@@ -1,69 +1,1142 @@
-import Image from "next/image";
+"use client";
 
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Mali, Noto_Sans_Thai } from "next/font/google";
+
+const font = Noto_Sans_Thai({ subsets: ["thai", "latin"], weight: ["400", "500", "600", "700"] });
+const noteFont = Mali({ subsets: ["thai", "latin"], weight: ["500", "600", "700"] });
+
+/* ---------- types & constants ---------- */
+type Task = {
+  id: string;
+  title: string;
+  time: string; // HH:mm
+  done: boolean;
+  date: string; // yyyy-mm-dd
+};
+type View = "single" | "grid";
+
+const DAYS_SHORT = ["อา.", "จ.", "อ.", "พ.", "พฤ.", "ศ.", "ส."];
+const MONTHS = [
+  "มกราคม", "กุมภาพันธ์", "มีนาคม", "เมษายน", "พฤษภาคม", "มิถุนายน",
+  "กรกฎาคม", "สิงหาคม", "กันยายน", "ตุลาคม", "พฤศจิกายน", "ธันวาคม",
+];
+const STORAGE_KEY = "todo-app-v1";
+const DAYS_BACK = 60;
+const DAYS_FORWARD = 120;
+const TILTS = [-1.2, 0.9, -0.6, 1.1];
+const NEW_ID = "__new__";
+
+/* ---------- animations ---------- */
+const CSS = `
+html{-webkit-tap-highlight-color:transparent;-webkit-text-size-adjust:100%;text-size-adjust:100%}
+body{touch-action:manipulation;overscroll-behavior-y:none}
+@keyframes note-in{from{opacity:0;transform:translateY(16px) scale(.95)}to{opacity:1;transform:none}}
+@keyframes note-out{to{opacity:0;transform:translateY(-14px) scale(.88)}}
+@keyframes pop-a{0%{transform:scale(1)}35%{transform:scale(.93)}70%{transform:scale(1.03)}100%{transform:scale(1)}}
+@keyframes pop-b{0%{transform:scale(1)}35%{transform:scale(.93)}70%{transform:scale(1.03)}100%{transform:scale(1)}}
+@keyframes view-grid{from{opacity:0;transform:scale(1.08)}to{opacity:1;transform:none}}
+@keyframes view-single{from{opacity:0;transform:scale(.9)}to{opacity:1;transform:none}}
+@keyframes stamp{0%{opacity:0;transform:scale(1.8) rotate(-14deg)}35%{opacity:1;transform:scale(1) rotate(-8deg)}75%{opacity:1;transform:scale(1) rotate(-8deg)}100%{opacity:0;transform:scale(1.05) rotate(-8deg)}}
+@keyframes fade-in{from{opacity:0}to{opacity:1}}
+@keyframes fade-up{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+@keyframes sheet-in{from{transform:translateY(100%)}to{transform:none}}
+@keyframes ring{0%{transform:scale(1);opacity:.55}100%{transform:scale(1.9);opacity:0}}
+@keyframes toast-in{from{opacity:0;transform:translateY(12px) scale(.96)}to{opacity:1;transform:none}}
+.anim-note-in{animation:note-in .5s cubic-bezier(.22,1,.36,1) both}
+.anim-note-out{animation:note-out .26s cubic-bezier(.4,0,1,1) forwards}
+.anim-pop-a{animation:pop-a .4s cubic-bezier(.34,1.56,.64,1)}
+.anim-pop-b{animation:pop-b .4s cubic-bezier(.34,1.56,.64,1)}
+.anim-view-grid{animation:view-grid .42s cubic-bezier(.22,1,.36,1) both}
+.anim-view-single{animation:view-single .42s cubic-bezier(.22,1,.36,1) both}
+.anim-stamp{animation:stamp .9s cubic-bezier(.22,1,.36,1) forwards}
+.anim-fade{animation:fade-in .25s ease both}
+.anim-swap{animation:fade-up .35s cubic-bezier(.22,1,.36,1) both}
+.anim-sheet{animation:sheet-in .42s cubic-bezier(.22,1,.36,1) both}
+.anim-ring{animation:ring 1.4s cubic-bezier(0,0,.2,1) infinite}
+.anim-toast{animation:toast-in .35s cubic-bezier(.22,1,.36,1) both}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}
+`;
+
+/* ---------- helpers ---------- */
+const pad = (n: number) => String(n).padStart(2, "0");
+const toKey = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const addDays = (d: Date, n: number) => {
+  const x = new Date(d);
+  x.setDate(x.getDate() + n);
+  return x;
+};
+const buddhist = (d: Date) => d.getFullYear() + 543;
+const uid = () => Math.random().toString(36).slice(2, 10);
+const nowHM = () => {
+  const d = new Date();
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+const vibrate = (ms: number) => {
+  try {
+    navigator.vibrate?.(ms);
+  } catch {}
+};
+
+function seedTasks(todayKey: string): Task[] {
+  const mk = (title: string, time: string, done = false): Task => ({
+    id: uid(), title, time, done, date: todayKey,
+  });
+  return [
+    mk("วางแผนงานสัปดาห์นี้", "09:00"),
+    mk("อ่านหนังสือ 20 หน้า", "12:30"),
+    mk("ออกไปเดินเล่นรับลม", "17:00"),
+    mk("ดื่มน้ำแก้วแรกของวัน", "07:00", true),
+  ];
+}
+
+/* ---------- speech → tasks ---------- */
+type SRAlt = { transcript: string };
+type SRResult = { isFinal: boolean; 0: SRAlt };
+type SREvent = { results: ArrayLike<SRResult> };
+type SR = {
+  lang: string;
+  interimResults: boolean;
+  continuous: boolean;
+  maxAlternatives: number;
+  start(): void;
+  stop(): void;
+  abort(): void;
+  onresult: ((e: SREvent) => void) | null;
+  onerror: ((e: { error: string }) => void) | null;
+  onend: (() => void) | null;
+};
+type SRCtor = new () => SR;
+const getSR = (): SRCtor | null => {
+  if (typeof window === "undefined") return null;
+  const w = window as unknown as { SpeechRecognition?: SRCtor; webkitSpeechRecognition?: SRCtor };
+  return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
+};
+
+const TH_NUM: Record<string, number> = {
+  หนึ่ง: 1, สอง: 2, สาม: 3, สี่: 4, ห้า: 5, หก: 6, เจ็ด: 7, แปด: 8, เก้า: 9, สิบ: 10, สิบเอ็ด: 11, สิบสอง: 12,
+};
+const NUM = "(?<n>\\d{1,2}|สิบเอ็ด|สิบสอง|สิบ|หนึ่ง|สอง|สาม|สี่|ห้า|หก|เจ็ด|แปด|เก้า)";
+const PRE = "(?:ตอน|เวลา)?\\s*";
+const TAIL = "(?:\\s*(?<half>ครึ่ง)|\\s*(?<min>\\d{1,2})\\s*นาที)?";
+type Groups = Record<string, string | undefined>;
+const toN = (s?: string) => (s === undefined ? NaN : /^\d+$/.test(s) ? Number(s) : TH_NUM[s] ?? NaN);
+
+const TIME_RULES: [RegExp, (g: Groups) => number][] = [
+  [new RegExp(`${PRE}(?<h>\\d{1,2})\\s*[:.]\\s*(?<m>\\d{2})(?:\\s*(?:น\\.|นาฬิกา))?`), (g) => toN(g.h)],
+  [new RegExp(`${PRE}${NUM}\\s*นาฬิกา${TAIL}`), (g) => toN(g.n)],
+  [new RegExp(`${PRE}เที่ยงคืน`), () => 0],
+  [new RegExp(`${PRE}ตี\\s*${NUM}${TAIL}`), (g) => toN(g.n)],
+  [new RegExp(`${PRE}บ่าย\\s*(?:${NUM}\\s*)?(?:โมง)?(?:\\s*เย็น)?${TAIL}`), (g) => (g.n ? 12 + (toN(g.n) % 12) : 13)],
+  [new RegExp(`${PRE}เที่ยง(?:วัน)?${TAIL}`), () => 12],
+  [new RegExp(`${PRE}${NUM}\\s*ทุ่ม${TAIL}`), (g) => (18 + toN(g.n)) % 24],
+  [
+    new RegExp(`${PRE}${NUM}\\s*โมง\\s*(?<p>เช้า|เย็น|ค่ำ)?${TAIL}`),
+    (g) => {
+      const n = toN(g.n);
+      if (g.p === "เช้า") return n;
+      if (g.p) return n < 12 ? n + 12 : n;
+      return n <= 5 ? n + 12 : n;
+    },
+  ],
+];
+
+function extractTime(s: string): { time: string | null; rest: string } {
+  for (const [re, hourOf] of TIME_RULES) {
+    const m = s.match(re);
+    if (!m || m.index === undefined) continue;
+    const g: Groups = m.groups ?? {};
+    const h = hourOf(g);
+    const min = g.m ? Number(g.m) : g.half ? 30 : g.min ? Number(g.min) : 0;
+    if (!Number.isFinite(h) || h < 0 || h > 23 || min < 0 || min > 59) continue;
+    return {
+      time: `${pad(h)}:${pad(min)}`,
+      rest: `${s.slice(0, m.index)} ${s.slice(m.index + m[0].length)}`,
+    };
+  }
+  return { time: null, rest: s };
+}
+
+function cleanTitle(s: string) {
+  let t = s.replace(/\s+/g, " ").trim();
+  for (let i = 0; i < 2; i++) {
+    t = t
+      .replace(/^(?:ตอน|เวลา|ช่วง)\s*/, "")
+      .replace(/\s*(?:ตอน|เวลา|ช่วง|นะ|น่ะ|ด้วย|ครับ|ค่ะ|คะ)$/, "")
+      .trim();
+  }
+  return t;
+}
+
+function parseSpeech(raw: string): { title: string; time: string }[] {
+  const text = raw
+    .replace(/[๐-๙]/g, (d) => String("๐๑๒๓๔๕๖๗๘๙".indexOf(d)))
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!text) return [];
+  const parts = text
+    .split(/\s*(?:,|และก็|แล้วก็|จากนั้นก็|จากนั้น|ต่อด้วย|และ)\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const out: { title: string; time: string; explicit: boolean }[] = [];
+  for (const p of parts) {
+    const { time, rest } = extractTime(p);
+    const title = cleanTitle(rest);
+    if (!title) {
+      const last = out[out.length - 1];
+      if (time && last && !last.explicit) {
+        last.time = time;
+        last.explicit = true;
+      }
+      continue;
+    }
+    out.push({ title, time: time ?? nowHM(), explicit: !!time });
+  }
+  return out.map(({ title, time }) => ({ title, time }));
+}
+
+/* ---------- tap helper (single vs double) ---------- */
+function useTap(single: () => void, double: () => void, delay = 240) {
+  const timer = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (timer.current !== null) clearTimeout(timer.current);
+    },
+    []
+  );
+  return () => {
+    if (timer.current !== null) {
+      clearTimeout(timer.current);
+      timer.current = null;
+      double();
+    } else {
+      timer.current = window.setTimeout(() => {
+        timer.current = null;
+        single();
+      }, delay);
+    }
+  };
+}
+
+/* ---------- icons ---------- */
+type IconProps = { className?: string };
+const Svg = ({ className = "w-5 h-5", children }: IconProps & { children: React.ReactNode }) => (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden>
+    {children}
+  </svg>
+);
+const IconCheck = (p: IconProps) => <Svg {...p}><path d="M20 6 9 17l-5-5" /></Svg>;
+const IconBell = (p: IconProps) => <Svg {...p}><path d="M6 8a6 6 0 1 1 12 0c0 7 3 9 3 9H3s3-2 3-9" /><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" /></Svg>;
+const IconClock = (p: IconProps) => <Svg {...p}><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></Svg>;
+const IconTrash = (p: IconProps) => <Svg {...p}><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14" /></Svg>;
+const IconMic = (p: IconProps) => <Svg {...p}><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3" /></Svg>;
+const IconPlus = (p: IconProps) => <Svg {...p}><path d="M12 5v14M5 12h14" /></Svg>;
+
+/* ---------- main ---------- */
 export default function Home() {
+  const [ready, setReady] = useState(false);
+  const [today, setToday] = useState<Date>(() => new Date(0));
+  const [selected, setSelected] = useState<Date>(() => new Date(0));
+  const [tasks, setTasks] = useState<Task[]>([]);
+  const [view, setView] = useState<View>("single");
+  const [focusId, setFocusId] = useState<string | null>(null);
+  const [voice, setVoice] = useState<{ final: string; interim: string } | null>(null);
+  const [toast, setToast] = useState<{ msg: string; n: number } | null>(null);
+
+  const stripRef = useRef<HTMLDivElement>(null);
+  const pinchRef = useRef<HTMLDivElement>(null);
+  const zoomRef = useRef<HTMLDivElement>(null);
+  const viewRef = useRef<View>("single");
+  const actionsRef = useRef<{ toGrid: () => void; toSingle: (id: string | null) => void }>({
+    toGrid: () => {},
+    toSingle: () => {},
+  });
+  const recRef = useRef<SR | null>(null);
+  const voiceTextRef = useRef("");
+  const voiceErrRef = useRef<string | null>(null);
+  const discardRef = useRef(false);
+
+  // load from localStorage
+  useEffect(() => {
+    const now = new Date();
+    setToday(now);
+    setSelected(now);
+    let loaded: Task[] | null = null;
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) loaded = JSON.parse(raw);
+    } catch {}
+    setTasks(loaded ?? seedTasks(toKey(now)));
+    setReady(true);
+  }, []);
+
+  useEffect(() => {
+    if (!ready) return;
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(tasks));
+    } catch {}
+  }, [tasks, ready]);
+
+  // block browser zoom (pinch, iOS gestures, ctrl +/-)
+  useEffect(() => {
+    const prevent = (e: Event) => e.preventDefault();
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length > 1) e.preventDefault();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && ["+", "-", "=", "0"].includes(e.key)) e.preventDefault();
+    };
+    const opts: AddEventListenerOptions = { passive: false };
+    document.addEventListener("gesturestart", prevent, opts);
+    document.addEventListener("gesturechange", prevent, opts);
+    document.addEventListener("gestureend", prevent, opts);
+    document.addEventListener("touchmove", onTouchMove, opts);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("gesturestart", prevent);
+      document.removeEventListener("gesturechange", prevent);
+      document.removeEventListener("gestureend", prevent);
+      document.removeEventListener("touchmove", onTouchMove);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, []);
+
+  const toGrid = () => {
+    vibrate(8);
+    setView("grid");
+  };
+  const toSingle = (id: string | null) => {
+    vibrate(8);
+    setFocusId(id);
+    setView("single");
+  };
+  useEffect(() => {
+    viewRef.current = view;
+    actionsRef.current = { toGrid, toSingle };
+  });
+
+  // pinch (2 fingers) to switch views + ctrl/trackpad pinch on desktop
+  useEffect(() => {
+    if (!ready) return;
+    const area = pinchRef.current;
+    const zoom = zoomRef.current;
+    if (!area || !zoom) return;
+
+    const g = { active: false, fired: false, start: 0, mx: 0, my: 0 };
+    let lastWheel = 0;
+    const dist = (t: TouchList) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+    const noteAt = (x: number, y: number) =>
+      document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-note-id]")?.dataset.noteId ?? null;
+    const reset = () => {
+      zoom.style.transition = "transform .38s cubic-bezier(.22,1,.36,1)";
+      zoom.style.transform = "";
+    };
+
+    const onStart = (e: TouchEvent) => {
+      if (e.touches.length !== 2) return;
+      g.active = true;
+      g.fired = false;
+      g.start = dist(e.touches) || 1;
+      g.mx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+      g.my = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+      const r = zoom.getBoundingClientRect();
+      zoom.style.transformOrigin = `${g.mx - r.left}px ${g.my - r.top}px`;
+      zoom.style.transition = "none";
+    };
+    const onMove = (e: TouchEvent) => {
+      if (!g.active || e.touches.length !== 2) return;
+      e.preventDefault();
+      if (g.fired) return;
+      const ratio = dist(e.touches) / g.start;
+      zoom.style.transform = `scale(${Math.min(1.15, Math.max(0.85, ratio))})`;
+      if (viewRef.current === "single" && ratio < 0.8) {
+        g.fired = true;
+        reset();
+        actionsRef.current.toGrid();
+      } else if (viewRef.current === "grid" && ratio > 1.25) {
+        g.fired = true;
+        reset();
+        actionsRef.current.toSingle(noteAt(g.mx, g.my));
+      }
+    };
+    const onEnd = (e: TouchEvent) => {
+      if (g.active && e.touches.length < 2) {
+        g.active = false;
+        reset();
+      }
+    };
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey) return;
+      e.preventDefault();
+      if (!area.contains(e.target as Node)) return;
+      const now = Date.now();
+      if (now - lastWheel < 500) return;
+      if (e.deltaY > 2 && viewRef.current === "single") {
+        lastWheel = now;
+        actionsRef.current.toGrid();
+      } else if (e.deltaY < -2 && viewRef.current === "grid") {
+        lastWheel = now;
+        actionsRef.current.toSingle(noteAt(e.clientX, e.clientY));
+      }
+    };
+
+    area.addEventListener("touchstart", onStart, { passive: true });
+    area.addEventListener("touchmove", onMove, { passive: false });
+    area.addEventListener("touchend", onEnd);
+    area.addEventListener("touchcancel", onEnd);
+    window.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      area.removeEventListener("touchstart", onStart);
+      area.removeEventListener("touchmove", onMove);
+      area.removeEventListener("touchend", onEnd);
+      area.removeEventListener("touchcancel", onEnd);
+      window.removeEventListener("wheel", onWheel);
+    };
+  }, [ready]);
+
+  // toast auto hide
+  useEffect(() => {
+    if (!toast) return;
+    const id = window.setTimeout(() => setToast(null), 2400);
+    return () => clearTimeout(id);
+  }, [toast]);
+  const showToast = useCallback((msg: string) => setToast((t) => ({ msg, n: (t?.n ?? 0) + 1 })), []);
+
+  // stop mic on unmount
+  useEffect(
+    () => () => {
+      discardRef.current = true;
+      recRef.current?.abort();
+    },
+    []
+  );
+
+  const selectedKey = toKey(selected);
+  const todayKey = toKey(today);
+  const isToday = selectedKey === todayKey;
+
+  // center the selected day in the strip
+  useEffect(() => {
+    if (!ready) return;
+    const c = stripRef.current;
+    const el = c?.querySelector<HTMLElement>(`[data-key="${selectedKey}"]`);
+    if (!c || !el) return;
+    c.scrollTo({ left: el.offsetLeft - (c.clientWidth - el.clientWidth) / 2, behavior: "smooth" });
+  }, [selectedKey, ready]);
+
+  const days = useMemo(
+    () => Array.from({ length: DAYS_BACK + DAYS_FORWARD + 1 }, (_, i) => addDays(today, i - DAYS_BACK)),
+    [today]
+  );
+
+  const dayTasks = useMemo(() => tasks.filter((t) => t.date === selectedKey), [tasks, selectedKey]);
+  const doneCount = dayTasks.filter((t) => t.done).length;
+  const percent = dayTasks.length ? Math.round((doneCount / dayTasks.length) * 100) : 0;
+
+  const toggle = (id: string) => {
+    vibrate(12);
+    setTasks((ts) => ts.map((t) => (t.id === id ? { ...t, done: !t.done } : t)));
+  };
+  const remove = (id: string) => setTasks((ts) => ts.filter((t) => t.id !== id));
+  const edit = (id: string, patch: Partial<Task>) =>
+    setTasks((ts) => ts.map((t) => (t.id === id ? { ...t, ...patch } : t)));
+  const add = (title: string, time: string) =>
+    setTasks((ts) => [...ts, { id: uid(), title, time, done: false, date: selectedKey }]);
+  const addMany = (items: { title: string; time: string }[]) => {
+    const created: Task[] = items.map((it) => ({ id: uid(), title: it.title, time: it.time, done: false, date: selectedKey }));
+    setTasks((ts) => [...ts, ...created]);
+    return created;
+  };
+  const clearFocus = useCallback(() => setFocusId(null), []);
+
+  /* ---------- voice ---------- */
+  const startVoice = () => {
+    if (recRef.current) {
+      recRef.current.stop();
+      return;
+    }
+    const Ctor = getSR();
+    if (!Ctor) {
+      showToast("เบราว์เซอร์นี้ยังไม่รองรับการพูดสั่งงาน");
+      return;
+    }
+    const rec = new Ctor();
+    rec.lang = "th-TH";
+    rec.interimResults = true;
+    rec.continuous = false;
+    rec.maxAlternatives = 1;
+    discardRef.current = false;
+    voiceTextRef.current = "";
+    voiceErrRef.current = null;
+
+    rec.onresult = (e) => {
+      let fin = "";
+      let inter = "";
+      for (let i = 0; i < e.results.length; i++) {
+        const r = e.results[i];
+        if (r.isFinal) fin += r[0].transcript;
+        else inter += r[0].transcript;
+      }
+      voiceTextRef.current = `${fin} ${inter}`.trim();
+      setVoice({ final: fin, interim: inter });
+    };
+    rec.onerror = (e) => {
+      voiceErrRef.current = e.error;
+    };
+    rec.onend = () => {
+      recRef.current = null;
+      setVoice(null);
+      if (discardRef.current) return;
+      const err = voiceErrRef.current;
+      if (err === "not-allowed" || err === "service-not-allowed") {
+        showToast("กรุณาอนุญาตให้ใช้ไมโครโฟนก่อนนะ");
+        return;
+      }
+      const items = parseSpeech(voiceTextRef.current);
+      if (!items.length) {
+        showToast(err === "network" ? "เชื่อมต่อไม่ได้ ลองใหม่อีกครั้งนะ" : "ไม่ได้ยินเสียง ลองพูดอีกครั้งนะ");
+        return;
+      }
+      const created = addMany(items);
+      setFocusId(created[0].id);
+      vibrate(20);
+      showToast(`บันทึกแล้ว ${created.length} งาน`);
+    };
+
+    recRef.current = rec;
+    setVoice({ final: "", interim: "" });
+    try {
+      rec.start();
+      vibrate(10);
+    } catch {
+      recRef.current = null;
+      setVoice(null);
+      showToast("เริ่มฟังไม่สำเร็จ ลองใหม่อีกครั้งนะ");
+    }
+  };
+  const stopVoice = () => recRef.current?.stop();
+  const cancelVoice = () => {
+    discardRef.current = true;
+    recRef.current?.abort();
+  };
+
+  const headline =
+    dayTasks.length === 0
+      ? "วันนี้ยังว่างอยู่เลย"
+      : percent === 100
+      ? "เยี่ยมมาก! ทำครบแล้ว"
+      : percent >= 50
+      ? "ใกล้เสร็จแล้ว สู้ ๆ!"
+      : percent > 0
+      ? "เริ่มต้นได้ดีแล้วนะ!"
+      : "มาเริ่มกันทีละอย่างนะ";
+
   return (
-    <div className="flex flex-col flex-1 items-center justify-center bg-zinc-50 font-sans dark:bg-black">
-      <main className="flex flex-1 w-full max-w-3xl flex-col items-center justify-between py-32 px-16 bg-white dark:bg-black sm:items-start">
-        <Image
-          className="dark:invert h-5 w-[100px]"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
-        />
-        <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
-          <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-black dark:text-zinc-50">
-            To get started, edit the{" "}
-            <code className="rounded bg-black/[.06] px-1.5 py-0.5 font-mono text-[0.9em] dark:bg-white/[.08]">
-              page.tsx
-            </code>{" "}
-            file.
-          </h1>
-          <p className="max-w-md text-lg leading-8 text-zinc-600 dark:text-zinc-400">
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Learning
-            </a>{" "}
-            center.
-          </p>
-        </div>
-        <div className="flex flex-col gap-4 text-base font-medium sm:flex-row">
-          <a
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-background transition-colors hover:bg-[#383838] dark:hover:bg-[#ccc] md:w-[158px]"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
+    <div className={`${font.className} min-h-screen bg-[#EDE9DC]`}>
+      <style dangerouslySetInnerHTML={{ __html: CSS }} />
+      <div className="relative mx-auto min-h-screen w-full max-w-[430px] overflow-x-hidden bg-[#FFFDF5] pb-32 text-[#2B2A26] shadow-sm">
+        {/* header */}
+        <header className="flex items-center justify-between px-5 pt-5">
+          <div className="flex items-center gap-2.5">
+            <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#F7E28C]">
+              <IconCheck className="h-4 w-4" />
+            </span>
+            <span className="text-lg font-semibold">ละมุน</span>
+          </div>
+          <button
+            aria-label="การแจ้งเตือน"
+            className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#FAF3D6] transition duration-200 active:scale-90"
           >
-            <Image
-              className="dark:invert h-[14px] w-4"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={14}
+            <IconBell className="h-[18px] w-[18px]" />
+          </button>
+        </header>
+
+        {ready && (
+          <main className="anim-fade px-5">
+            {/* progress */}
+            <section className="mt-6 flex items-center justify-between rounded-3xl bg-[#F7E28C] p-5">
+              <div className="min-w-0 flex-1 pr-3">
+                <p key={headline} className="anim-swap text-[17px] font-semibold">{headline}</p>
+                <p className="mt-1 text-xs text-[#6F6540]">
+                  สำเร็จแล้ว {doneCount} จาก {dayTasks.length} งาน{isToday ? "วันนี้" : "ของวันนี้"}
+                </p>
+                <div className="mt-4 h-1.5 w-full overflow-hidden rounded-full bg-[#E8D07A]">
+                  <div
+                    className="h-full rounded-full bg-[#4A4527] transition-[width] duration-700 ease-[cubic-bezier(.22,1,.36,1)]"
+                    style={{ width: `${percent}%` }}
+                  />
+                </div>
+              </div>
+              <div className="flex h-[60px] w-[60px] shrink-0 items-center justify-center rounded-full bg-[#FDF3C4] text-sm font-bold">
+                <span key={percent} className="anim-swap">{percent}%</span>
+              </div>
+            </section>
+
+            {/* date strip */}
+            <section className="mt-6">
+              <div className="flex items-center justify-between">
+                <h2 key={`${selected.getMonth()}-${selected.getFullYear()}`} className="anim-swap text-base font-semibold">
+                  {MONTHS[selected.getMonth()]} {buddhist(selected)}
+                </h2>
+                {!isToday && (
+                  <button
+                    onClick={() => setSelected(new Date())}
+                    className="anim-fade rounded-full bg-[#F3EDD3] px-3 py-1 text-xs font-medium transition duration-200 active:scale-90"
+                  >
+                    วันนี้
+                  </button>
+                )}
+              </div>
+              <div
+                ref={stripRef}
+                className="relative -mx-5 mt-3 flex gap-1 overflow-x-auto scroll-smooth px-5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+              >
+                {days.map((d) => {
+                  const k = toKey(d);
+                  const active = k === selectedKey;
+                  const hasTask = tasks.some((t) => t.date === k);
+                  return (
+                    <button
+                      key={k}
+                      data-key={k}
+                      onClick={() => setSelected(d)}
+                      className={`flex w-[52px] shrink-0 flex-col items-center gap-1.5 rounded-2xl py-2.5 transition-all duration-300 ease-[cubic-bezier(.22,1,.36,1)] active:scale-90 ${
+                        active ? "bg-[#F7E28C]" : "hover:bg-[#F8F2DA]"
+                      }`}
+                    >
+                      <span className={`text-[11px] transition-colors duration-300 ${active ? "text-[#5E5530]" : "text-[#8A867A]"}`}>
+                        {DAYS_SHORT[d.getDay()]}
+                      </span>
+                      <span className={`text-[17px] font-semibold ${k === todayKey && !active ? "text-[#B8860B]" : ""}`}>
+                        {d.getDate()}
+                      </span>
+                      <span
+                        className={`h-1 w-1 rounded-full transition-colors duration-300 ${
+                          hasTask ? (active ? "bg-[#4A4527]" : "bg-[#D9A15A]") : "bg-transparent"
+                        }`}
+                      />
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+
+            {/* notes area (pinch here) */}
+            <div ref={pinchRef} style={{ touchAction: "pan-x pan-y" }}>
+              <div className="mt-5 flex items-center gap-2">
+                <h2 className="text-base font-semibold">
+                  {isToday ? "งานของวันนี้" : `งานวันที่ ${selected.getDate()}`}
+                </h2>
+                <span key={dayTasks.length} className="anim-swap rounded-full bg-[#F3EDD3] px-2 py-0.5 text-[11px] font-medium">
+                  {dayTasks.length}
+                </span>
+              </div>
+
+              <div ref={zoomRef} className="will-change-transform">
+                {view === "single" ? (
+                  <div key={`s-${selectedKey}`} className="anim-view-single">
+                    <NoteCarousel
+                      tasks={dayTasks}
+                      focusId={focusId}
+                      onFocused={clearFocus}
+                      onToggle={toggle}
+                      onRemove={remove}
+                      onEdit={edit}
+                      onAdd={add}
+                    />
+                  </div>
+                ) : (
+                  <div key={`g-${selectedKey}`} className="anim-view-grid">
+                    <NoteGrid
+                      tasks={dayTasks}
+                      focusId={focusId}
+                      onFocused={clearFocus}
+                      onOpen={(id) => toSingle(id)}
+                      onToggle={toggle}
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+          </main>
+        )}
+      </div>
+
+      {/* mic button */}
+      {ready && (
+        <div
+          className="pointer-events-none fixed inset-x-0 bottom-0 z-30 mx-auto flex max-w-[430px] justify-end px-5"
+          style={{ paddingBottom: "calc(env(safe-area-inset-bottom) + 20px)" }}
+        >
+          <button
+            onClick={startVoice}
+            aria-label="พูดเพื่อเพิ่มงาน"
+            className="anim-note-in pointer-events-auto flex h-14 w-14 items-center justify-center rounded-full bg-[#4A4527] text-[#FFE680] shadow-[0_10px_24px_rgba(74,69,39,0.35)] transition-transform duration-200 ease-[cubic-bezier(.34,1.56,.64,1)] hover:scale-105 active:scale-90"
+          >
+            <IconMic className="h-6 w-6" />
+          </button>
+        </div>
+      )}
+
+      {/* listening sheet */}
+      {voice && (
+        <div className="fixed inset-0 z-40 mx-auto max-w-[430px]">
+          <div className="anim-fade absolute inset-0 bg-[#2B2A26]/25 backdrop-blur-[2px]" onClick={cancelVoice} />
+          <div
+            className="anim-sheet absolute inset-x-0 bottom-0 rounded-t-[28px] bg-[#FFFDF5] px-6 pt-4 shadow-[0_-10px_30px_rgba(0,0,0,0.12)]"
+            style={{ paddingBottom: "calc(env(safe-area-inset-bottom) + 24px)" }}
+          >
+            <div className="mx-auto h-1 w-10 rounded-full bg-[#E3DCC0]" />
+            <p className="mt-4 text-center text-sm font-medium text-[#8A867A]">กำลังฟัง… พูดงานที่ต้องทำได้เลย</p>
+            <div
+              className={`${noteFont.className} mt-4 min-h-[96px] rounded-2xl bg-[#FFF2B3] px-4 py-3 text-xl font-semibold leading-snug text-[#3A3520] shadow-[0_6px_14px_rgba(120,100,20,0.12)]`}
+            >
+              {voice.final || voice.interim ? (
+                <>
+                  {voice.final}
+                  <span className="text-[#3A3520]/45 transition-colors duration-200">{voice.interim}</span>
+                </>
+              ) : (
+                <span className="text-base font-medium text-[#3A3520]/40">
+                  เช่น “ประชุมบ่ายสามโมง แล้วก็ ซื้อนมหกโมงเย็น”
+                </span>
+              )}
+            </div>
+            <div className="mt-6 flex items-center justify-between">
+              <button
+                onClick={cancelVoice}
+                className="w-20 text-left text-sm font-medium text-[#8A867A] transition duration-200 active:scale-95"
+              >
+                ยกเลิก
+              </button>
+              <div className="relative h-16 w-16">
+                <span className="anim-ring absolute inset-0 rounded-full bg-[#F7E28C]" />
+                <span className="anim-ring absolute inset-0 rounded-full bg-[#F7E28C]" style={{ animationDelay: ".7s" }} />
+                <button
+                  onClick={stopVoice}
+                  aria-label="หยุดและบันทึก"
+                  className="relative z-10 flex h-16 w-16 items-center justify-center rounded-full bg-[#4A4527] text-[#FFE680] transition-transform duration-200 active:scale-90"
+                >
+                  <IconMic className="h-7 w-7" />
+                </button>
+              </div>
+              <button
+                onClick={stopVoice}
+                className="w-20 text-right text-sm font-semibold text-[#4A4527] transition duration-200 active:scale-95"
+              >
+                บันทึก
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* toast */}
+      {toast && (
+        <div
+          key={toast.n}
+          className="pointer-events-none fixed inset-x-0 z-50 flex justify-center px-5"
+          style={{ bottom: "calc(env(safe-area-inset-bottom) + 92px)" }}
+        >
+          <div className="anim-toast rounded-full bg-[#2B2A26] px-4 py-2 text-sm text-[#FFFDF5] shadow-lg">{toast.msg}</div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------- check stamp ---------- */
+function Stamp({ small = false }: { small?: boolean }) {
+  return (
+    <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+      <div
+        className={`anim-stamp flex items-center justify-center rounded-full border-[#4A4527] bg-[#FFE680]/60 text-[#4A4527] ${
+          small ? "h-12 w-12 border-[3px]" : "h-28 w-28 border-4"
+        }`}
+      >
+        <IconCheck className={small ? "h-6 w-6" : "h-14 w-14"} />
+      </div>
+    </div>
+  );
+}
+
+/* ---------- post-it carousel (single view) ---------- */
+function NoteCarousel({
+  tasks,
+  focusId,
+  onFocused,
+  onToggle,
+  onRemove,
+  onEdit,
+  onAdd,
+}: {
+  tasks: Task[];
+  focusId: string | null;
+  onFocused: () => void;
+  onToggle: (id: string) => void;
+  onRemove: (id: string) => void;
+  onEdit: (id: string, patch: Partial<Task>) => void;
+  onAdd: (title: string, time: string) => void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const prevLen = useRef(tasks.length);
+  const first = useRef(true);
+  const [page, setPage] = useState(0);
+  const total = tasks.length + 1;
+
+  const goTo = (i: number, behavior: ScrollBehavior = "smooth") => {
+    const c = ref.current;
+    const el = c?.children[i] as HTMLElement | undefined;
+    if (!c || !el) return;
+    c.scrollTo({ left: el.offsetLeft - (c.clientWidth - el.clientWidth) / 2, behavior });
+  };
+
+  // jump to a focused note (from grid / voice) or to the blank page after adding
+  useEffect(() => {
+    const grew = tasks.length > prevLen.current;
+    prevLen.current = tasks.length;
+    if (focusId) {
+      const idx = focusId === NEW_ID ? tasks.length : tasks.findIndex((t) => t.id === focusId);
+      if (idx >= 0) {
+        const behavior: ScrollBehavior = first.current ? "auto" : "smooth";
+        requestAnimationFrame(() => goTo(idx, behavior));
+      }
+      onFocused();
+    } else if (grew && !first.current) {
+      goTo(tasks.length);
+    }
+    first.current = false;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tasks.length, focusId]);
+
+  const onScroll = () => {
+    const c = ref.current;
+    if (!c) return;
+    const mid = c.scrollLeft + c.clientWidth / 2;
+    let best = 0;
+    let bestDist = Infinity;
+    Array.from(c.children).forEach((child, i) => {
+      const el = child as HTMLElement;
+      const dist = Math.abs(el.offsetLeft + el.clientWidth / 2 - mid);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = i;
+      }
+    });
+    setPage(best);
+  };
+
+  return (
+    <section className="mt-2">
+      <div
+        ref={ref}
+        onScroll={onScroll}
+        className="relative -mx-5 flex snap-x snap-mandatory gap-4 overflow-x-auto overscroll-x-contain px-[8%] py-5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+      >
+        {tasks.map((t, i) => (
+          <div key={t.id} data-note-id={t.id} className="w-[84%] shrink-0 snap-center">
+            <Note
+              task={t}
+              tilt={TILTS[i % TILTS.length]}
+              onToggle={() => onToggle(t.id)}
+              onRemove={() => onRemove(t.id)}
+              onEdit={(patch) => onEdit(t.id, patch)}
             />
-            Deploy Now
-          </a>
-          <a
-            className="flex h-12 w-full items-center justify-center rounded-full border border-solid border-black/[.08] px-5 transition-colors hover:border-transparent hover:bg-black/[.04] dark:border-white/[.145] dark:hover:bg-[#1a1a1a] md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Documentation
-          </a>
+          </div>
+        ))}
+        <div data-note-id={NEW_ID} className="w-[84%] shrink-0 snap-center">
+          <BlankNote tilt={TILTS[tasks.length % TILTS.length]} onAdd={onAdd} />
         </div>
-      </main>
+      </div>
+
+      <div className="flex items-center justify-center gap-1.5">
+        {Array.from({ length: total }, (_, i) => (
+          <button
+            key={i}
+            onClick={() => goTo(i)}
+            aria-label={`หน้า ${i + 1}`}
+            className={`h-1.5 rounded-full transition-all duration-500 ease-[cubic-bezier(.22,1,.36,1)] ${
+              i === page ? "w-5 bg-[#4A4527]" : "w-1.5 bg-[#D8D0A8]"
+            }`}
+          />
+        ))}
+      </div>
+      <p className="mt-3 text-center text-xs leading-relaxed text-[#8A867A]">
+        ปัดซ้าย–ขวาเพื่อดูโน้ต · แตะสองครั้งเพื่อติ๊ก
+        <br />
+        ใช้สองนิ้วจีบเข้าเพื่อดูทั้งหมด
+      </p>
+    </section>
+  );
+}
+
+/* ---------- note grid (zoomed-out view, 3 columns) ---------- */
+function NoteGrid({
+  tasks,
+  focusId,
+  onFocused,
+  onOpen,
+  onToggle,
+}: {
+  tasks: Task[];
+  focusId: string | null;
+  onFocused: () => void;
+  onOpen: (id: string) => void;
+  onToggle: (id: string) => void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!focusId) return;
+    const el = ref.current?.querySelector<HTMLElement>(`[data-note-id="${focusId}"]`);
+    el?.scrollIntoView({ behavior: "smooth", block: "center" });
+    onFocused();
+  }, [focusId, onFocused]);
+
+  return (
+    <section className="mt-2">
+      <div ref={ref} className="grid grid-cols-3 gap-3 py-4">
+        {tasks.map((t, i) => (
+          <GridNote key={t.id} task={t} index={i} onOpen={() => onOpen(t.id)} onToggle={() => onToggle(t.id)} />
+        ))}
+        <div
+          data-note-id={NEW_ID}
+          className="anim-note-in"
+          style={{ animationDelay: `${Math.min(tasks.length, 11) * 35}ms` }}
+        >
+          <button
+            type="button"
+            onClick={() => onOpen(NEW_ID)}
+            aria-label="เขียนงานใหม่"
+            className="flex aspect-square w-full items-center justify-center rounded-sm border-2 border-dashed border-[#D8C77A] text-[#B8A55A] transition duration-200 hover:bg-[#FFF8D9] active:scale-95"
+          >
+            <IconPlus className="h-6 w-6" />
+          </button>
+        </div>
+      </div>
+      <p className="mt-1 text-center text-xs leading-relaxed text-[#8A867A]">
+        แตะเพื่อเปิดอ่าน · แตะสองครั้งเพื่อติ๊ก
+        <br />
+        ใช้สองนิ้วถ่างออกเพื่อขยายโน้ต
+      </p>
+    </section>
+  );
+}
+
+function GridNote({
+  task,
+  index,
+  onOpen,
+  onToggle,
+}: {
+  task: Task;
+  index: number;
+  onOpen: () => void;
+  onToggle: () => void;
+}) {
+  const [burst, setBurst] = useState(0);
+  const tap = useTap(onOpen, () => {
+    onToggle();
+    setBurst((b) => b + 1);
+  });
+  const tilt = TILTS[index % TILTS.length] * 1.6;
+
+  return (
+    <div
+      data-note-id={task.id}
+      className={burst === 0 ? "anim-note-in" : burst % 2 ? "anim-pop-a" : "anim-pop-b"}
+      style={burst === 0 ? { animationDelay: `${Math.min(index, 11) * 35}ms` } : undefined}
+    >
+      <button
+        type="button"
+        onClick={tap}
+        aria-label={task.title}
+        className="relative flex aspect-square w-full select-none flex-col rounded-sm p-2.5 text-left shadow-[0_6px_12px_rgba(120,100,20,0.2)] transition-[background-color,box-shadow,scale] duration-300 ease-[cubic-bezier(.22,1,.36,1)] [-webkit-touch-callout:none] active:scale-95 active:shadow-[0_3px_6px_rgba(120,100,20,0.18)]"
+        style={{ background: task.done ? "#EFE8C0" : "#FFE680", rotate: `${tilt}deg` }}
+      >
+        <span
+          className={`${noteFont.className} line-clamp-4 break-words text-[13px] font-semibold leading-snug transition-colors duration-300 ${
+            task.done ? "text-[#3A3520]/45 line-through" : "text-[#3A3520]"
+          }`}
+        >
+          {task.title}
+        </span>
+        <span className="mt-auto flex items-center justify-between text-[10px] text-[#4A4527]/70">
+          <span>{task.time}</span>
+          <span
+            className={`flex h-4 w-4 items-center justify-center rounded-full border transition-colors duration-300 ${
+              task.done ? "border-[#4A4527] bg-[#4A4527] text-[#FFE680]" : "border-[#4A4527]/50"
+            }`}
+          >
+            <IconCheck
+              className={`h-3 w-3 transition-transform duration-300 ease-[cubic-bezier(.34,1.56,.64,1)] ${
+                task.done ? "scale-100" : "scale-0"
+              }`}
+            />
+          </span>
+        </span>
+        {burst > 0 && task.done && <Stamp key={burst} small />}
+      </button>
+    </div>
+  );
+}
+
+/* ---------- note (existing task) ---------- */
+function Note({
+  task,
+  tilt,
+  onToggle,
+  onRemove,
+  onEdit,
+}: {
+  task: Task;
+  tilt: number;
+  onToggle: () => void;
+  onRemove: () => void;
+  onEdit: (patch: Partial<Task>) => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [leaving, setLeaving] = useState(false);
+  const [burst, setBurst] = useState(0);
+  const taRef = useRef<HTMLTextAreaElement>(null);
+  const enteredAt = useRef(0);
+
+  const remove = () => {
+    if (leaving) return;
+    setLeaving(true);
+    window.setTimeout(onRemove, 240);
+  };
+  const flip = () => {
+    onToggle();
+    setBurst((b) => b + 1);
+  };
+
+  // tap once = edit (focus right away so the keyboard opens), tap twice quickly = check
+  const onNoteClick = (e: React.MouseEvent) => {
+    if ((e.target as HTMLElement).closest("button,input,label")) return;
+    const now = Date.now();
+    if (now - enteredAt.current < 320) {
+      enteredAt.current = 0;
+      taRef.current?.blur();
+      flip();
+      return;
+    }
+    if (!editing) {
+      enteredAt.current = now;
+      taRef.current?.focus();
+    }
+  };
+
+  return (
+    <div className={leaving ? "anim-note-out" : burst === 0 ? "anim-note-in" : burst % 2 ? "anim-pop-a" : "anim-pop-b"}>
+      <div
+        onClick={onNoteClick}
+        className="relative flex h-[320px] cursor-text select-none flex-col rounded-sm p-5 shadow-[0_10px_20px_rgba(120,100,20,0.22)] transition-[background-color,box-shadow] duration-500 ease-[cubic-bezier(.22,1,.36,1)] [-webkit-touch-callout:none]"
+        style={{ background: task.done ? "#EFE8C0" : "#FFE680", rotate: `${tilt}deg` }}
+      >
+        <div className="flex items-center justify-between">
+          <button
+            onClick={flip}
+            aria-label={task.done ? "ยกเลิกเสร็จสิ้น" : "ทำเสร็จแล้ว"}
+            className={`flex h-9 w-9 items-center justify-center rounded-full border-2 transition-all duration-300 ease-[cubic-bezier(.34,1.56,.64,1)] active:scale-90 ${
+              task.done ? "border-[#4A4527] bg-[#4A4527] text-[#FFE680]" : "border-[#4A4527]/60 bg-white/40"
+            }`}
+          >
+            <IconCheck
+              className={`h-5 w-5 transition-transform duration-300 ease-[cubic-bezier(.34,1.56,.64,1)] ${
+                task.done ? "scale-100" : "scale-0"
+              }`}
+            />
+          </button>
+          <button
+            onClick={remove}
+            aria-label="ลบงาน"
+            className="text-[#4A4527]/50 transition duration-200 hover:text-[#C2563F] active:scale-90"
+          >
+            <IconTrash className="h-5 w-5" />
+          </button>
+        </div>
+
+        <textarea
+          ref={taRef}
+          value={task.title}
+          onChange={(e) => onEdit({ title: e.target.value })}
+          onFocus={(e) => {
+            setEditing(true);
+            const el = e.currentTarget;
+            requestAnimationFrame(() => {
+              const len = el.value.length;
+              el.setSelectionRange(len, len);
+            });
+          }}
+          onBlur={() => {
+            setEditing(false);
+            if (!task.title.trim()) remove();
+          }}
+          className={`${noteFont.className} mt-3 w-full flex-1 resize-none bg-transparent text-[28px] font-semibold leading-[1.3] outline-none transition-colors duration-300 ${
+            editing ? "pointer-events-auto select-text" : "pointer-events-none"
+          } ${task.done ? "text-[#3A3520]/45 line-through decoration-2" : "text-[#3A3520]"}`}
+        />
+
+        <label className="mt-2 flex items-center gap-1.5 text-sm text-[#4A4527]/80">
+          <IconClock className="h-4 w-4" />
+          <input
+            type="time"
+            value={task.time}
+            onChange={(e) => onEdit({ time: e.target.value })}
+            className="bg-transparent outline-none"
+          />
+        </label>
+
+        {burst > 0 && task.done && <Stamp key={burst} />}
+      </div>
+    </div>
+  );
+}
+
+/* ---------- blank note (write a new task) ---------- */
+function BlankNote({ tilt, onAdd }: { tilt: number; onAdd: (title: string, time: string) => void }) {
+  const [title, setTitle] = useState("");
+  const [time, setTime] = useState("09:00");
+
+  const submit = () => {
+    if (!title.trim()) return;
+    onAdd(title.trim(), time);
+    setTitle("");
+    vibrate(12);
+  };
+
+  return (
+    <div className="anim-note-in">
+      <div
+        className="flex h-[320px] flex-col rounded-sm p-5 shadow-[0_10px_20px_rgba(120,100,20,0.18)]"
+        style={{ background: "#FFF2B3", rotate: `${tilt}deg` }}
+      >
+        <textarea
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+          placeholder="เขียนงานใหม่ตรงนี้…"
+          className={`${noteFont.className} w-full flex-1 resize-none bg-transparent text-[28px] font-semibold leading-[1.3] text-[#3A3520] outline-none placeholder:text-[#3A3520]/30`}
+        />
+        <div className="mt-2 flex items-center justify-between">
+          <label className="flex items-center gap-1.5 text-sm text-[#4A4527]/80">
+            <IconClock className="h-4 w-4" />
+            <input
+              type="time"
+              value={time}
+              onChange={(e) => setTime(e.target.value)}
+              className="bg-transparent outline-none"
+            />
+          </label>
+          <button
+            onClick={submit}
+            disabled={!title.trim()}
+            className="rounded-full bg-[#4A4527] px-4 py-1.5 text-sm font-semibold text-[#FFF2B3] transition-all duration-300 ease-[cubic-bezier(.34,1.56,.64,1)] active:scale-90 disabled:opacity-30"
+          >
+            แปะโน้ต
+          </button>
+        </div>
+      </div>
     </div>
   );
 }
