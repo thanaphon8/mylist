@@ -25,6 +25,7 @@ const MONTHS = [
 ];
 const STORAGE_KEY = "todo-app-v1";
 const MEMO_KEY = "todo-app-memos-v1";
+const VIEW_KEY = "todo-app-view-v1";
 const DAYS_BACK = 60;
 const DAYS_FORWARD = 120;
 const TILTS = [-1.2, 0.9, -0.6, 1.1];
@@ -83,6 +84,14 @@ body{touch-action:manipulation;overscroll-behavior-y:none}
 .anim-sheet{animation:sheet-in .42s cubic-bezier(.22,1,.36,1) both}
 .anim-ring{animation:ring 1.4s cubic-bezier(0,0,.2,1) infinite}
 .anim-toast{animation:toast-in .35s cubic-bezier(.22,1,.36,1) both}
+@keyframes slide-r{from{opacity:0;transform:translateX(56px)}to{opacity:1;transform:none}}
+@keyframes slide-l{from{opacity:0;transform:translateX(-56px)}to{opacity:1;transform:none}}
+@keyframes sheet-out{from{transform:none}to{transform:translateY(100%)}}
+@keyframes fade-out{from{opacity:1}to{opacity:0}}
+.anim-slide-r{animation:slide-r .42s cubic-bezier(.22,1,.36,1) both}
+.anim-slide-l{animation:slide-l .42s cubic-bezier(.22,1,.36,1) both}
+.anim-sheet-out{animation:sheet-out .34s cubic-bezier(.4,0,.2,1) forwards}
+.anim-fade-out{animation:fade-out .34s ease forwards}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}
 `;
 
@@ -103,6 +112,11 @@ const nowHM = () => {
 const vibrate = (ms: number) => {
   try {
     navigator.vibrate?.(ms);
+  } catch {}
+};
+const saveView = (v: View) => {
+  try {
+    localStorage.setItem(VIEW_KEY, v);
   } catch {}
 };
 
@@ -297,6 +311,14 @@ export default function Home() {
       const rm = localStorage.getItem(MEMO_KEY);
       if (rm) setMemos(JSON.parse(rm));
     } catch {}
+    try {
+      // จำมุมมองล่าสุด (โน้ตเต็ม / 3 ช่อง) ที่ผู้ใช้เลือกไว้
+      const sv = localStorage.getItem(VIEW_KEY);
+      if (sv === "grid" || sv === "single") {
+        viewRef.current = sv;
+        setView(sv);
+      }
+    } catch {}
     const initial = loaded ?? seedTasks(toKey(now));
     setTasks(initial);
     setSettled(new Set(initial.filter((t) => t.done).map((t) => t.id)));
@@ -316,6 +338,11 @@ export default function Home() {
       localStorage.setItem(MEMO_KEY, JSON.stringify(memos));
     } catch {}
   }, [memos, ready]);
+
+  useEffect(() => {
+    if (!ready) return;
+    saveView(view);
+  }, [view, ready]);
 
   // block browser zoom (pinch, iOS gestures, ctrl +/-)
   useEffect(() => {
@@ -343,11 +370,13 @@ export default function Home() {
 
   const toGrid = () => {
     vibrate(8);
+    saveView("grid");
     setFlipKey(flipRef.current ? toKey(selected) : null);
     setView("grid");
   };
   const toSingle = (id: string | null) => {
     vibrate(8);
+    saveView("single");
     setFocusId(id);
     setView("single");
   };
@@ -363,23 +392,56 @@ export default function Home() {
     const zoom = zoomRef.current;
     if (!area || !zoom) return;
 
-    const g = { active: false, fired: false, start: 0, mx: 0, my: 0, bases: [] as { el: HTMLElement; dx: number }[] };
+    const g = {
+      active: false,
+      fired: false,
+      start: 0,
+      base: 1,
+      mx: 0,
+      my: 0,
+      last: 1, // ระยะนิ้วล่าสุด
+      lastS: 1, // สเกลล่าสุด
+      timer: 0,
+      bases: [] as { el: HTMLElement; dx: number; dy: number }[],
+    };
     let lastWheel = 0;
     const dist = (t: TouchList) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+    const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
     const noteAt = (x: number, y: number) =>
       document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-note-id]")?.dataset.noteId ?? null;
     const noteEls = () => Array.from(zoom.querySelectorAll<HTMLElement>("[data-note-id]"));
     const clearNotes = (animated: boolean) => {
-      noteEls().forEach((el) => {
+      g.bases.forEach(({ el }) => {
+        if (!el.isConnected) return;
         el.style.transition = animated ? "transform .6s cubic-bezier(.22,1,.36,1)" : "none";
         el.style.transform = "";
       });
     };
-    // โน้ตค่อย ๆ หดและขยับเข้าหากันตามนิ้วที่จีบ
+    // จำตำแหน่งโน้ตของมุมมองปัจจุบัน ไว้ใช้ทำแอนิเมชันตามนิ้ว
+    const capture = () => {
+      const r = zoom.getBoundingClientRect();
+      const zs = zoom.offsetWidth ? r.width / zoom.offsetWidth : 1;
+      const cx = r.left + r.width / 2;
+      const single = viewRef.current === "single";
+      g.bases = noteEls().map((el) => {
+        const nr = el.getBoundingClientRect();
+        const ex = nr.left + nr.width / 2;
+        const ey = nr.top + nr.height / 2;
+        return single ? { el, dx: (ex - cx) / zs, dy: 0 } : { el, dx: (ex - g.mx) / zs, dy: (ey - g.my) / zs };
+      });
+    };
+    // มุมมองโน้ตเต็ม: โน้ตค่อย ๆ หดและขยับเข้าหากันตามนิ้วที่จีบ
     const squeeze = (p: number) => {
       g.bases.forEach(({ el, dx }) => {
         el.style.transition = "transform .14s ease-out";
         el.style.transform = `translateX(${-dx * 0.28 * p}px) scale(${1 - 0.22 * p})`;
+      });
+    };
+    // มุมมอง 3 ช่อง: โน้ตค่อย ๆ ขยายและแยกออกจากจุดที่ถ่างนิ้ว
+    const spread = (q: number) => {
+      g.bases.forEach(({ el, dx, dy }) => {
+        el.style.transition = "transform .14s ease-out";
+        el.style.transform = `translate(${dx * 0.22 * q}px, ${dy * 0.22 * q}px) scale(${1 + 0.16 * q})`;
       });
     };
     const reset = () => {
@@ -392,54 +454,67 @@ export default function Home() {
       const m = new Map<string, DOMRect>();
       noteEls().forEach((el) => m.set(el.dataset.noteId as string, el.getBoundingClientRect()));
       flipRef.current = m;
-      clearNotes(false);
-      zoom.style.transition = "none";
-      zoom.style.transform = "";
       actionsRef.current.toGrid();
+    };
+    // หลังสลับมุมมอง: ปล่อยให้แอนิเมชันเดินต่อโดยไม่ถูกตัด แล้วค่อยกลับมาตามนิ้วต่อในมุมมองใหม่
+    const afterFire = () => {
+      g.fired = true;
+      g.bases = [];
+      g.base = g.lastS;
+      g.start = g.last || 1;
+      window.clearTimeout(g.timer);
+      g.timer = window.setTimeout(() => {
+        if (!g.active) return;
+        g.base = g.lastS;
+        g.start = g.last || 1;
+        capture();
+        g.fired = false;
+      }, 800);
     };
 
     const onStart = (e: TouchEvent) => {
       if (e.touches.length !== 2) return;
+      window.clearTimeout(g.timer);
       g.active = true;
       g.fired = false;
+      g.base = 1;
       g.start = dist(e.touches) || 1;
+      g.last = g.start;
+      g.lastS = 1;
       g.mx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
       g.my = (e.touches[0].clientY + e.touches[1].clientY) / 2;
       const r = zoom.getBoundingClientRect();
       zoom.style.transformOrigin = `${g.mx - r.left}px ${g.my - r.top}px`;
       zoom.style.transition = "none";
-      if (viewRef.current === "single") {
-        const cx = r.left + r.width / 2;
-        g.bases = noteEls().map((el) => {
-          const nr = el.getBoundingClientRect();
-          return { el, dx: nr.left + nr.width / 2 - cx };
-        });
-      } else {
-        g.bases = [];
-      }
+      capture();
     };
     const onMove = (e: TouchEvent) => {
       if (!g.active || e.touches.length !== 2) return;
       e.preventDefault();
-      if (g.fired) return;
-      const ratio = dist(e.touches) / g.start;
-      // ขยับตามนิ้วแบบนุ่ม ๆ เหมือนกระดาษเอียงเล็กน้อย
-      const s = Math.min(1.3, Math.max(0.75, ratio));
+      const d = dist(e.touches);
+      const ratio = d / g.start;
+      // ขยับตามนิ้วแบบนุ่ม ๆ เหมือนกระดาษเอียงเล็กน้อย (ต่อเนื่องแม้สลับมุมมองไปแล้ว จนกว่าจะปล่อยมือ)
+      const s = Math.min(1.3, Math.max(0.75, g.base * ratio));
+      g.last = d;
+      g.lastS = s;
       zoom.style.transition = "transform .14s ease-out";
       zoom.style.transform = `scale(${s}) rotate(${(1 - s) * 6}deg)`;
-      squeeze(viewRef.current === "single" ? Math.min(1, Math.max(0, (1 - ratio) / 0.2)) : 0);
-      if (viewRef.current === "single" && ratio < 0.8) {
-        g.fired = true;
+      if (g.fired) return;
+      const v = viewRef.current;
+      if (v === "single") squeeze(clamp01((1 - ratio) / 0.2));
+      else spread(clamp01((ratio - 1) / 0.25));
+      if (v === "single" && ratio < 0.8) {
         goGrid();
-      } else if (viewRef.current === "grid" && ratio > 1.25) {
-        g.fired = true;
-        reset();
+        afterFire();
+      } else if (v === "grid" && ratio > 1.25) {
         actionsRef.current.toSingle(noteAt(g.mx, g.my));
+        afterFire();
       }
     };
     const onEnd = (e: TouchEvent) => {
       if (g.active && e.touches.length < 2) {
         g.active = false;
+        window.clearTimeout(g.timer);
         reset();
       }
     };
@@ -464,6 +539,7 @@ export default function Home() {
     area.addEventListener("touchcancel", onEnd);
     window.addEventListener("wheel", onWheel, { passive: false });
     return () => {
+      window.clearTimeout(g.timer);
       area.removeEventListener("touchstart", onStart);
       area.removeEventListener("touchmove", onMove);
       area.removeEventListener("touchend", onEnd);
@@ -480,14 +556,15 @@ export default function Home() {
     const root = zoomRef.current;
     if (!from || !root) return;
     const vw = window.innerWidth;
+    const zs = root.offsetWidth ? root.getBoundingClientRect().width / root.offsetWidth : 1;
     Array.from(root.querySelectorAll<HTMLElement>("[data-note-id]")).forEach((el, i) => {
       const first = from.get(el.dataset.noteId as string);
       if (!first) return;
       const last = el.getBoundingClientRect();
       if (!last.width) return;
       const off = first.right < 0 || first.left > vw;
-      let dx = first.left + first.width / 2 - (last.left + last.width / 2);
-      const dy = first.top + first.height / 2 - (last.top + last.height / 2);
+      let dx = (first.left + first.width / 2 - (last.left + last.width / 2)) / zs;
+      const dy = (first.top + first.height / 2 - (last.top + last.height / 2)) / zs;
       const sc = first.width / last.width;
       if (off) dx = Math.sign(dx) * Math.min(Math.abs(dx), vw * 0.7);
       el.animate(
@@ -669,7 +746,6 @@ export default function Home() {
     if (outOfRange(toKey(d))) setAnchor(d);
     setSelected(d);
     setVis({ m: d.getMonth(), y: d.getFullYear() });
-    setCal(null);
   };
   const goToday = () => {
     if (outOfRange(todayKey)) setAnchor(today);
@@ -982,7 +1058,7 @@ export default function Home() {
             <div className="mx-auto h-1 w-10 rounded-full bg-[#E3DCC0]" />
             <p className="mt-4 text-center text-sm font-medium text-[#8A867A]">กำลังฟัง… พูดงานที่ต้องทำได้เลย</p>
             <div
-              className={`${noteFont.className} mt-4 min-h-[96px] rounded-2xl bg-[#FFF2B3] px-4 py-3 text-xl font-semibold leading-snug text-[#3A3520] shadow-[0_6px_14px_rgba(120,100,20,0.12)]`}
+              className={`${noteFont.className} mt-4 min-h-[96px] rounded-2xl bg-[#FFF2B3] px-4 py-3 text-xl font-semibold leading-snug text-[#3A3520] shadow-[0_5px_0_rgba(60,48,8,0.55)]`}
             >
               {voice.final || voice.interim ? (
                 <>
@@ -1409,7 +1485,7 @@ function GridNote({
         type="button"
         onClick={tap}
         aria-label={task.title}
-        className={`relative flex aspect-square w-full select-none flex-col rounded-sm p-2.5 text-left shadow-[0_6px_12px_rgba(120,100,20,0.2)] transition-[background-color,box-shadow,scale] duration-300 ease-[cubic-bezier(.22,1,.36,1)] [-webkit-touch-callout:none] active:scale-95 active:shadow-[0_3px_6px_rgba(120,100,20,0.18)]`}
+        className={`relative flex aspect-square w-full select-none flex-col rounded-sm p-2.5 text-left shadow-[0_5px_0_rgba(60,48,8,0.6)] transition-[background-color,box-shadow,scale] duration-300 ease-[cubic-bezier(.22,1,.36,1)] [-webkit-touch-callout:none] active:scale-95 active:shadow-[0_2px_0_rgba(60,48,8,0.6)]`}
         style={{ background: task.done ? col.done : col.bg, rotate: `${tilt}deg` }}
       >
         <span
@@ -1474,7 +1550,7 @@ function Note({
     <div className={leaving ? "anim-note-out" : burst === 0 ? "anim-note-in" : burst % 2 ? "anim-pop-a" : "anim-pop-b"}>
       <div
         onClick={onNoteClick}
-        className="relative flex h-[320px] cursor-text select-none flex-col rounded-sm p-5 shadow-[0_10px_20px_rgba(120,100,20,0.22)] transition-[background-color,box-shadow] duration-500 ease-[cubic-bezier(.22,1,.36,1)] [-webkit-touch-callout:none]"
+        className="relative flex h-[320px] cursor-text select-none flex-col rounded-sm p-5 shadow-[0_7px_0_rgba(60,48,8,0.6)] transition-[background-color,box-shadow] duration-500 ease-[cubic-bezier(.22,1,.36,1)] [-webkit-touch-callout:none]"
         style={{ background: task.done ? col.done : col.bg, rotate: `${tilt}deg` }}
       >
         <div className="flex items-center justify-end">
@@ -1543,7 +1619,7 @@ function BlankNote({ tilt, onAdd }: { tilt: number; onAdd: (title: string, time:
   return (
     <div className="anim-note-in">
       <div
-        className="flex h-[320px] flex-col rounded-sm p-5 shadow-[0_10px_20px_rgba(120,100,20,0.18)] transition-[background-color] duration-500"
+        className="flex h-[320px] flex-col rounded-sm p-5 shadow-[0_7px_0_rgba(60,48,8,0.6)] transition-[background-color] duration-500"
         style={{ background: PASTELS[ci].bg, rotate: `${tilt}deg` }}
       >
         <textarea
@@ -1600,7 +1676,7 @@ function DayMemo({
         {label}
       </h2>
       <div
-        className="relative mt-4 rounded-sm px-5 pb-4 pt-6 shadow-[0_10px_20px_rgba(160,70,50,0.18)]"
+        className="relative mt-4 rounded-sm px-5 pb-4 pt-6 shadow-[0_7px_0_rgba(110,40,28,0.6)]"
         style={{ background: "#FFCFC7", rotate: "-0.6deg" }}
       >
         <span className="absolute -top-2 left-1/2 h-4 w-4 -translate-x-1/2 rounded-full bg-[#E5604D] shadow-[0_3px_5px_rgba(120,30,20,0.35)]" />
@@ -1643,16 +1719,154 @@ function CalendarSheet({
     ...Array.from({ length: lead }, () => null),
     ...Array.from({ length: count }, (_, i) => i + 1),
   ];
+  const [closing, setClosing] = useState(false);
+  const [entered, setEntered] = useState(false);
+  const [slide, setSlide] = useState<"l" | "r" | null>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const swipeRef = useRef<HTMLDivElement>(null);
+  const touch = useRef({ x: 0, y: 0, t: 0, axis: "" as "" | "x" | "y", dx: 0, dy: 0, busy: false });
+  const timers = useRef<number[]>([]);
+
+  // ล็อกพื้นหลังไม่ให้เลื่อนขึ้นลงขณะเปิดปฏิทิน (รวมถึงบน iOS)
+  useEffect(() => {
+    const html = document.documentElement;
+    const prevBody = document.body.style.overflow;
+    const prevHtml = html.style.overflow;
+    document.body.style.overflow = "hidden";
+    html.style.overflow = "hidden";
+    const root = rootRef.current;
+    const stop = (e: Event) => e.preventDefault();
+    root?.addEventListener("touchmove", stop, { passive: false });
+    root?.addEventListener("wheel", stop, { passive: false });
+    return () => {
+      document.body.style.overflow = prevBody;
+      html.style.overflow = prevHtml;
+      root?.removeEventListener("touchmove", stop);
+      root?.removeEventListener("wheel", stop);
+      timers.current.forEach((id) => clearTimeout(id));
+    };
+  }, []);
+
+  // ปิดแบบถูกดึงลงอย่างนุ่มนวล (ต่อจากตำแหน่งที่ลากอยู่) แล้วค่อยถอดชีตออก
+  const closeWith = (fn?: () => void) => {
+    if (closing) return;
+    setClosing(true);
+    const p = panelRef.current;
+    if (p) {
+      const from = p.style.transform || "translateY(0px)";
+      p.style.transition = "none";
+      p.animate([{ transform: from }, { transform: "translateY(110%)" }], {
+        duration: 360,
+        easing: "cubic-bezier(.32,.72,0,1)",
+        fill: "forwards",
+      });
+    }
+    fn?.();
+    timers.current.push(window.setTimeout(onClose, 380));
+  };
+
   const shift = (n: number) => {
     const d = new Date(cal.y, cal.m + n, 1);
+    setSlide(n > 0 ? "r" : "l");
     setCal({ y: d.getFullYear(), m: d.getMonth() });
   };
 
+  // ปัดซ้าย/ขวาเปลี่ยนเดือน (ตามนิ้ว แล้วสไลด์ออก/เข้า) และลากลงเพื่อปิด
+  const movingEl = () => swipeRef.current?.firstElementChild as HTMLElement | null;
+  const onTS = (e: React.TouchEvent) => {
+    if (touch.current.busy || closing || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    touch.current = { ...touch.current, x: t.clientX, y: t.clientY, t: Date.now(), axis: "", dx: 0, dy: 0 };
+  };
+  const onTM = (e: React.TouchEvent) => {
+    const s = touch.current;
+    if (s.busy || closing || e.touches.length !== 1) return;
+    const dx = e.touches[0].clientX - s.x;
+    const dy = e.touches[0].clientY - s.y;
+    if (!s.axis) {
+      if (Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy)) s.axis = "x";
+      else if (Math.abs(dy) > 8) s.axis = "y";
+    }
+    if (s.axis === "x") {
+      s.dx = dx;
+      const el = movingEl();
+      if (!el) return;
+      el.style.transition = "none";
+      el.style.transform = `translateX(${dx * 0.85}px)`;
+      el.style.opacity = String(Math.max(0.35, 1 - Math.abs(dx) / 320));
+    } else if (s.axis === "y") {
+      s.dy = Math.max(0, dy);
+      const p = panelRef.current;
+      if (!p) return;
+      p.style.transition = "none";
+      p.style.transform = `translateY(${s.dy * 0.9}px)`;
+    }
+  };
+  const onTE = () => {
+    const s = touch.current;
+    const axis = s.axis;
+    s.axis = "";
+    if (axis === "y") {
+      const p = panelRef.current;
+      const fast = s.dy / Math.max(1, Date.now() - s.t) > 0.6;
+      if (s.dy > 110 || (fast && s.dy > 30)) {
+        closeWith();
+      } else if (p) {
+        p.style.transition = "transform .38s cubic-bezier(.22,1,.36,1)";
+        p.style.transform = "";
+        timers.current.push(
+          window.setTimeout(() => {
+            if (p) p.style.transition = "";
+          }, 400)
+        );
+      }
+      s.dy = 0;
+      return;
+    }
+    const el = movingEl();
+    if (axis !== "x" || !el || s.busy) return;
+    const w = el.clientWidth || 300;
+    const fast = Math.abs(s.dx) / Math.max(1, Date.now() - s.t) > 0.5;
+    if (Math.abs(s.dx) > w * 0.22 || (fast && Math.abs(s.dx) > 24)) {
+      const dir = s.dx < 0 ? 1 : -1;
+      s.busy = true;
+      el.style.transition = "transform .22s cubic-bezier(.4,0,1,1), opacity .22s ease-in";
+      el.style.transform = `translateX(${-dir * w * 0.5}px)`;
+      el.style.opacity = "0";
+      timers.current.push(
+        window.setTimeout(() => {
+          shift(dir);
+          s.busy = false;
+        }, 200)
+      );
+    } else {
+      el.style.transition = "transform .38s cubic-bezier(.22,1,.36,1), opacity .38s ease";
+      el.style.transform = "";
+      el.style.opacity = "";
+    }
+  };
+
   return (
-    <div className="fixed inset-0 z-40 mx-auto max-w-[430px]">
-      <div className="anim-fade absolute inset-0 bg-[#2B2A26]/25 backdrop-blur-[2px]" onClick={onClose} />
+    <div
+      ref={rootRef}
+      className={`fixed inset-0 z-40 mx-auto max-w-[430px] ${closing ? "pointer-events-none" : ""}`}
+      style={{ touchAction: "none" }}
+    >
       <div
-        className="anim-sheet absolute inset-x-0 bottom-0 rounded-t-[28px] bg-[#FFFDF5] px-6 pt-4 shadow-[0_-10px_30px_rgba(0,0,0,0.12)]"
+        className={`${closing ? "anim-fade-out" : "anim-fade"} absolute inset-0 bg-[#2B2A26]/25 backdrop-blur-[2px]`}
+        onClick={() => closeWith()}
+      />
+      <div
+        ref={panelRef}
+        onTouchStart={onTS}
+        onTouchMove={onTM}
+        onTouchEnd={onTE}
+        onTouchCancel={onTE}
+        onAnimationEnd={(e) => {
+          if (e.target === e.currentTarget) setEntered(true);
+        }}
+        className={`${entered ? "" : "anim-sheet"} absolute inset-x-0 bottom-0 rounded-t-[28px] bg-[#FFFDF5] px-6 pt-4 shadow-[0_-10px_30px_rgba(0,0,0,0.12)]`}
         style={{ paddingBottom: "calc(env(safe-area-inset-bottom) + 20px)" }}
       >
         <div className="mx-auto h-1 w-10 rounded-full bg-[#E3DCC0]" />
@@ -1685,38 +1899,43 @@ function CalendarSheet({
           ))}
         </div>
 
-        <div key={`${cal.y}-${cal.m}`} className="anim-swap mt-1 grid grid-cols-7 gap-y-1">
-          {cells.map((d, i) => {
-            if (d === null) return <span key={`e${i}`} />;
-            const k = `${cal.y}-${pad(cal.m + 1)}-${pad(d)}`;
-            const active = k === selectedKey;
-            const isT = k === todayKey;
-            return (
-              <div key={k} className="flex justify-center">
-                <button
-                  onClick={() => onPick(new Date(cal.y, cal.m, d))}
-                  className={`relative flex h-10 w-10 items-center justify-center rounded-full text-[15px] transition-all duration-200 active:scale-90 ${
-                    active
-                      ? "bg-[#F7E28C] font-semibold"
-                      : isT
-                      ? "font-semibold text-[#B8860B] ring-1 ring-[#E8D07A]"
-                      : "hover:bg-[#F8F2DA]"
-                  }`}
-                >
-                  {d}
-                  {marked.has(k) && (
-                    <span
-                      className={`absolute bottom-1 h-1 w-1 rounded-full ${active ? "bg-[#4A4527]" : "bg-[#D9A15A]"}`}
-                    />
-                  )}
-                </button>
-              </div>
-            );
-          })}
+        <div ref={swipeRef} className="overflow-hidden">
+          <div
+            key={`${cal.y}-${cal.m}`}
+            className={`${slide === "r" ? "anim-slide-r" : slide === "l" ? "anim-slide-l" : "anim-swap"} mt-1 grid grid-cols-7 gap-y-1`}
+          >
+            {cells.map((d, i) => {
+              if (d === null) return <span key={`e${i}`} />;
+              const k = `${cal.y}-${pad(cal.m + 1)}-${pad(d)}`;
+              const active = k === selectedKey;
+              const isT = k === todayKey;
+              return (
+                <div key={k} className="flex justify-center">
+                  <button
+                    onClick={() => closeWith(() => onPick(new Date(cal.y, cal.m, d)))}
+                    className={`relative flex h-10 w-10 items-center justify-center rounded-full text-[15px] transition-all duration-200 active:scale-90 ${
+                      active
+                        ? "bg-[#F7E28C] font-semibold"
+                        : isT
+                        ? "font-semibold text-[#B8860B] ring-1 ring-[#E8D07A]"
+                        : "hover:bg-[#F8F2DA]"
+                    }`}
+                  >
+                    {d}
+                    {marked.has(k) && (
+                      <span
+                        className={`absolute bottom-1 h-1 w-1 rounded-full ${active ? "bg-[#4A4527]" : "bg-[#D9A15A]"}`}
+                      />
+                    )}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
         </div>
 
         <button
-          onClick={() => onPick(today)}
+          onClick={() => closeWith(() => onPick(today))}
           className="mx-auto mt-4 block rounded-full px-4 py-1.5 text-sm font-medium text-[#4A4527] transition duration-200 hover:bg-[#F3EDD3] active:scale-95"
         >
           ไปวันนี้
