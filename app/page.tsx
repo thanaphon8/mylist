@@ -1,10 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Mali, Noto_Sans_Thai } from "next/font/google";
 
 const font = Noto_Sans_Thai({ subsets: ["thai", "latin"], weight: ["400", "500", "600", "700"] });
 const noteFont = Mali({ subsets: ["thai", "latin"], weight: ["500", "600", "700"] });
+const useIsoLayout = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 /* ---------- types & constants ---------- */
 type Task = {
@@ -46,6 +47,7 @@ const hashStr = (s: string) => {
   return h;
 };
 const colorOf = (t: Task) => PASTELS[(t.c ?? hashStr(t.id)) % PASTELS.length];
+const tiltOf = (id: string) => TILTS[hashStr(id) % TILTS.length];
 
 /* ---------- animations ---------- */
 const CSS = `
@@ -59,6 +61,8 @@ body{touch-action:manipulation;overscroll-behavior-y:none}
 @keyframes view-single{from{opacity:0;transform:scale(.88) rotate(-1.5deg)}to{opacity:1;transform:none}}
 @keyframes paper-in{0%{opacity:0;transform:translateY(-12px) scale(1.3) rotate(var(--r,5deg))}55%{opacity:1}100%{opacity:1;transform:none}}
 @keyframes stamp{0%{opacity:0;transform:scale(1.8) rotate(-14deg)}35%{opacity:1;transform:scale(1) rotate(-8deg)}75%{opacity:1;transform:scale(1) rotate(-8deg)}100%{opacity:0;transform:scale(1.05) rotate(-8deg)}}
+@keyframes stamp-down{0%{opacity:0;transform:scale(2.2) rotate(-4deg)}55%{opacity:1;transform:scale(.92) rotate(-12deg)}78%{transform:scale(1.04) rotate(-12deg)}100%{opacity:.92;transform:scale(1) rotate(-12deg)}}
+@keyframes float-away{0%{transform:none;opacity:1}100%{transform:translateY(-80px) scale(.8) rotate(7deg);opacity:0}}
 @keyframes fade-in{from{opacity:0}to{opacity:1}}
 @keyframes fade-up{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
 @keyframes sheet-in{from{transform:translateY(100%)}to{transform:none}}
@@ -72,6 +76,8 @@ body{touch-action:manipulation;overscroll-behavior-y:none}
 .anim-view-single{animation:view-single .55s cubic-bezier(.22,1,.36,1) both}
 .anim-paper{animation:paper-in .65s cubic-bezier(.22,1,.36,1) both}
 .anim-stamp{animation:stamp .9s cubic-bezier(.22,1,.36,1) forwards}
+.anim-stamp-down{animation:stamp-down .55s cubic-bezier(.22,1,.36,1) both}
+.anim-float{animation:float-away .45s cubic-bezier(.4,0,.2,1) forwards}
 .anim-fade{animation:fade-in .25s ease both}
 .anim-swap{animation:fade-up .35s cubic-bezier(.22,1,.36,1) both}
 .anim-sheet{animation:sheet-in .42s cubic-bezier(.22,1,.36,1) both}
@@ -233,6 +239,7 @@ const IconPlus = (p: IconProps) => <Svg {...p}><path d="M12 5v14M5 12h14" /></Sv
 const IconCalendar = (p: IconProps) => <Svg {...p}><rect x="3" y="5" width="18" height="16" rx="2" /><path d="M16 3v4M8 3v4M3 11h18" /></Svg>;
 const IconChevL = (p: IconProps) => <Svg {...p}><path d="m15 18-6-6 6-6" /></Svg>;
 const IconChevR = (p: IconProps) => <Svg {...p}><path d="m9 18 6-6-6-6" /></Svg>;
+const IconStamp = (p: IconProps) => <Svg {...p}><path d="M5 22h14" /><path d="M19.27 13.73A2.5 2.5 0 0 0 17.5 13h-11A2.5 2.5 0 0 0 4 15.5V17a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-1.5c0-.66-.26-1.3-.73-1.77" /><path d="M14 13V8.5C14 7 15 7 15 5a3 3 0 0 0-3-3c-1.66 0-3 1-3 3s1 2 1 3.5V13" /></Svg>;
 const IconStar = (p: IconProps) => <Svg {...p}><path d="m12 3 2.6 5.6 6.1.7-4.5 4.2 1.2 6-5.4-3-5.4 3 1.2-6L3.3 9.3l6.1-.7z" /></Svg>;
 
 /* ---------- main ---------- */
@@ -252,6 +259,14 @@ export default function Home() {
   const [cal, setCal] = useState<{ y: number; m: number } | null>(null);
   const [stuck, setStuck] = useState(false);
   const dateRef = useRef<HTMLElement>(null);
+  const [stampMode, setStampMode] = useState(false);
+  const [flipKey, setFlipKey] = useState<string | null>(null);
+  const flipRef = useRef<Map<string, DOMRect> | null>(null);
+  const [settled, setSettled] = useState<Set<string>>(() => new Set());
+  const [floating, setFloating] = useState<Set<string>>(() => new Set());
+  const tasksRef = useRef<Task[]>([]);
+  tasksRef.current = tasks;
+  const sinkTimers = useRef<Record<string, number[]>>({});
 
   const stripRef = useRef<HTMLDivElement>(null);
   const pinchRef = useRef<HTMLDivElement>(null);
@@ -282,7 +297,9 @@ export default function Home() {
       const rm = localStorage.getItem(MEMO_KEY);
       if (rm) setMemos(JSON.parse(rm));
     } catch {}
-    setTasks(loaded ?? seedTasks(toKey(now)));
+    const initial = loaded ?? seedTasks(toKey(now));
+    setTasks(initial);
+    setSettled(new Set(initial.filter((t) => t.done).map((t) => t.id)));
     setReady(true);
   }, []);
 
@@ -326,6 +343,7 @@ export default function Home() {
 
   const toGrid = () => {
     vibrate(8);
+    setFlipKey(flipRef.current ? toKey(selected) : null);
     setView("grid");
   };
   const toSingle = (id: string | null) => {
@@ -345,14 +363,39 @@ export default function Home() {
     const zoom = zoomRef.current;
     if (!area || !zoom) return;
 
-    const g = { active: false, fired: false, start: 0, mx: 0, my: 0 };
+    const g = { active: false, fired: false, start: 0, mx: 0, my: 0, bases: [] as { el: HTMLElement; dx: number }[] };
     let lastWheel = 0;
     const dist = (t: TouchList) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
     const noteAt = (x: number, y: number) =>
       document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-note-id]")?.dataset.noteId ?? null;
+    const noteEls = () => Array.from(zoom.querySelectorAll<HTMLElement>("[data-note-id]"));
+    const clearNotes = (animated: boolean) => {
+      noteEls().forEach((el) => {
+        el.style.transition = animated ? "transform .6s cubic-bezier(.22,1,.36,1)" : "none";
+        el.style.transform = "";
+      });
+    };
+    // โน้ตค่อย ๆ หดและขยับเข้าหากันตามนิ้วที่จีบ
+    const squeeze = (p: number) => {
+      g.bases.forEach(({ el, dx }) => {
+        el.style.transition = "transform .14s ease-out";
+        el.style.transform = `translateX(${-dx * 0.28 * p}px) scale(${1 - 0.22 * p})`;
+      });
+    };
     const reset = () => {
       zoom.style.transition = "transform .6s cubic-bezier(.22,1,.36,1)";
       zoom.style.transform = "";
+      clearNotes(true);
+    };
+    // เก็บตำแหน่งโน้ตตอนนี้ไว้ แล้วให้ตารางค่อย ๆ เรียงต่อจากตรงนั้น (FLIP)
+    const goGrid = () => {
+      const m = new Map<string, DOMRect>();
+      noteEls().forEach((el) => m.set(el.dataset.noteId as string, el.getBoundingClientRect()));
+      flipRef.current = m;
+      clearNotes(false);
+      zoom.style.transition = "none";
+      zoom.style.transform = "";
+      actionsRef.current.toGrid();
     };
 
     const onStart = (e: TouchEvent) => {
@@ -365,6 +408,15 @@ export default function Home() {
       const r = zoom.getBoundingClientRect();
       zoom.style.transformOrigin = `${g.mx - r.left}px ${g.my - r.top}px`;
       zoom.style.transition = "none";
+      if (viewRef.current === "single") {
+        const cx = r.left + r.width / 2;
+        g.bases = noteEls().map((el) => {
+          const nr = el.getBoundingClientRect();
+          return { el, dx: nr.left + nr.width / 2 - cx };
+        });
+      } else {
+        g.bases = [];
+      }
     };
     const onMove = (e: TouchEvent) => {
       if (!g.active || e.touches.length !== 2) return;
@@ -375,10 +427,10 @@ export default function Home() {
       const s = Math.min(1.3, Math.max(0.75, ratio));
       zoom.style.transition = "transform .14s ease-out";
       zoom.style.transform = `scale(${s}) rotate(${(1 - s) * 6}deg)`;
+      squeeze(viewRef.current === "single" ? Math.min(1, Math.max(0, (1 - ratio) / 0.2)) : 0);
       if (viewRef.current === "single" && ratio < 0.8) {
         g.fired = true;
-        reset();
-        actionsRef.current.toGrid();
+        goGrid();
       } else if (viewRef.current === "grid" && ratio > 1.25) {
         g.fired = true;
         reset();
@@ -399,7 +451,7 @@ export default function Home() {
       if (now - lastWheel < 500) return;
       if (e.deltaY > 2 && viewRef.current === "single") {
         lastWheel = now;
-        actionsRef.current.toGrid();
+        goGrid();
       } else if (e.deltaY < -2 && viewRef.current === "grid") {
         lastWheel = now;
         actionsRef.current.toSingle(noteAt(e.clientX, e.clientY));
@@ -419,6 +471,34 @@ export default function Home() {
       window.removeEventListener("wheel", onWheel);
     };
   }, [ready]);
+
+  // FLIP: โน้ตค่อย ๆ ย่อและเรียงเข้าช่องตอนจีบเป็น 3 ช่อง
+  useIsoLayout(() => {
+    if (view !== "grid") return;
+    const from = flipRef.current;
+    flipRef.current = null;
+    const root = zoomRef.current;
+    if (!from || !root) return;
+    const vw = window.innerWidth;
+    Array.from(root.querySelectorAll<HTMLElement>("[data-note-id]")).forEach((el, i) => {
+      const first = from.get(el.dataset.noteId as string);
+      if (!first) return;
+      const last = el.getBoundingClientRect();
+      if (!last.width) return;
+      const off = first.right < 0 || first.left > vw;
+      let dx = first.left + first.width / 2 - (last.left + last.width / 2);
+      const dy = first.top + first.height / 2 - (last.top + last.height / 2);
+      const sc = first.width / last.width;
+      if (off) dx = Math.sign(dx) * Math.min(Math.abs(dx), vw * 0.7);
+      el.animate(
+        [
+          { transform: `translate(${dx}px, ${dy}px) scale(${sc})`, opacity: off ? 0 : 1 },
+          { transform: "none", opacity: 1 },
+        ],
+        { duration: 720, delay: Math.min(i, 10) * 40, easing: "cubic-bezier(.22,1,.36,1)", fill: "backwards" }
+      );
+    });
+  }, [view]);
 
   // toast auto hide
   useEffect(() => {
@@ -495,7 +575,11 @@ export default function Home() {
     return () => window.removeEventListener("scroll", onScroll);
   }, [ready]);
 
-  const dayTasks = useMemo(() => tasks.filter((t) => t.date === selectedKey), [tasks, selectedKey]);
+  const dayTasks = useMemo(() => {
+    const list = tasks.filter((t) => t.date === selectedKey);
+    const isBack = (t: Task) => t.done && settled.has(t.id);
+    return [...list.filter((t) => !isBack(t)), ...list.filter(isBack)];
+  }, [tasks, selectedKey, settled]);
   const markedDates = useMemo(() => {
     const set = new Set<string>();
     tasks.forEach((t) => set.add(t.date));
@@ -509,7 +593,56 @@ export default function Home() {
 
   const toggle = (id: string) => {
     vibrate(12);
+    const cur = tasksRef.current.find((t) => t.id === id);
+    const willDone = !!cur && !cur.done;
+    sinkTimers.current[id]?.forEach((tm) => clearTimeout(tm));
+    sinkTimers.current[id] = [];
     setTasks((ts) => ts.map((t) => (t.id === id ? { ...t, done: !t.done } : t)));
+    if (!willDone) {
+      setSettled((st) => {
+        if (!st.has(id)) return st;
+        const n = new Set(st);
+        n.delete(id);
+        return n;
+      });
+      setFloating((f) => {
+        if (!f.has(id)) return f;
+        const n = new Set(f);
+        n.delete(id);
+        return n;
+      });
+      return;
+    }
+    // ประทับตราแล้ว รอสักครู่ ให้โน้ตลอยไปอยู่หลังสุด แล้วใบที่ยังไม่ทำเลื่อนมาแทน
+    // ถ้าไม่มีใบที่ยังไม่ทำเหลือให้เลื่อนเข้ามา ก็ไม่ต้องขยับอะไรเลย
+    const idx = dayTasks.findIndex((t) => t.id === id);
+    const hasNext = dayTasks.slice(idx + 1).some((t) => t.id !== id && !t.done);
+    const settle = () => {
+      const t = tasksRef.current.find((x) => x.id === id);
+      if (!t?.done) return;
+      setFloating((f) => {
+        if (!f.has(id)) return f;
+        const n = new Set(f);
+        n.delete(id);
+        return n;
+      });
+      // ไม่มีงานที่ยังไม่ทำเหลือ = ไม่มีอะไรให้เลื่อนเข้ามาแทน ปล่อยโน้ตไว้ที่เดิม
+      if (!tasksRef.current.some((x) => x.date === t.date && !x.done)) return;
+      setSettled((st) => new Set(st).add(id));
+    };
+    if (!hasNext) {
+      sinkTimers.current[id] = [window.setTimeout(settle, 900)];
+      return;
+    }
+    if (viewRef.current === "grid") {
+      // มุมมอง 3 ช่อง: ไม่ลอยหาย รอตราประทับลงเสร็จแล้วสลับตำแหน่งกันเลย
+      sinkTimers.current[id] = [window.setTimeout(settle, 800)];
+      return;
+    }
+    sinkTimers.current[id] = [
+      window.setTimeout(() => setFloating((f) => new Set(f).add(id)), 850),
+      window.setTimeout(settle, 1300),
+    ];
   };
   const remove = (id: string) => setTasks((ts) => ts.filter((t) => t.id !== id));
   const edit = (id: string, patch: Partial<Task>) =>
@@ -544,6 +677,12 @@ export default function Home() {
     scrollStripTo(todayKey);
   };
   const openCal = () => setCal({ y: selected.getFullYear(), m: selected.getMonth() });
+  const toggleStamp = () => {
+    vibrate(10);
+    const next = !stampMode;
+    setStampMode(next);
+    showToast(next ? "แตะโน้ตที่ต้องการเพื่อประทับตรา" : "ปิดโหมดตราประทับแล้ว");
+  };
 
   /* ---------- voice ---------- */
   const startVoice = () => {
@@ -775,15 +914,21 @@ export default function Home() {
                       onRemove={remove}
                       onEdit={edit}
                       onAdd={add}
+                      stampMode={stampMode}
+                      floatingIds={floating}
                     />
                   </div>
                 ) : (
-                  <div key={`g-${selectedKey}`} className="anim-view-grid">
+                  <div key={`g-${selectedKey}`} className={flipKey === selectedKey ? "" : "anim-view-grid"}>
                     <NoteGrid
                       tasks={dayTasks}
                       focusId={focusId}
                       onFocused={clearFocus}
                       onOpen={(id) => toSingle(id)}
+                      onToggle={toggle}
+                      flip={flipKey === selectedKey}
+                      stampMode={stampMode}
+                      floatingIds={floating}
                     />
                   </div>
                 )}
@@ -803,9 +948,19 @@ export default function Home() {
       {/* mic button */}
       {ready && (
         <div
-          className="pointer-events-none fixed inset-x-0 bottom-0 z-30 mx-auto flex max-w-[430px] justify-end px-5"
+          className="pointer-events-none fixed inset-x-0 bottom-0 z-30 mx-auto flex max-w-[430px] items-center justify-end gap-3 px-5"
           style={{ paddingBottom: "calc(env(safe-area-inset-bottom) + 20px)" }}
         >
+          <button
+            onClick={toggleStamp}
+            aria-label="ตราประทับ"
+            aria-pressed={stampMode}
+            className={`pointer-events-auto flex h-14 w-14 items-center justify-center rounded-full shadow-[0_10px_24px_rgba(74,69,39,0.25)] transition-all duration-300 ease-[cubic-bezier(.34,1.56,.64,1)] active:scale-90 ${
+              stampMode ? "scale-110 bg-[#C2563F] text-white" : "bg-[#F7E28C] text-[#4A4527]"
+            }`}
+          >
+            <IconStamp className="h-6 w-6" />
+          </button>
           <button
             onClick={startVoice}
             aria-label="พูดเพื่อเพิ่มงาน"
@@ -897,19 +1052,107 @@ export default function Home() {
   );
 }
 
-/* ---------- check stamp ---------- */
-function Stamp({ small = false }: { small?: boolean }) {
+/* ---------- stamp (serrated "สำเร็จ" seal) ---------- */
+const SEAL_PTS = (() => {
+  const n = 28;
+  const R = 48;
+  const r = 44.5;
+  return Array.from({ length: n * 2 }, (_, i) => {
+    const ang = (Math.PI * i) / n - Math.PI / 2;
+    const rad = i % 2 ? r : R;
+    return `${(50 + rad * Math.cos(ang)).toFixed(2)},${(50 + rad * Math.sin(ang)).toFixed(2)}`;
+  }).join(" ");
+})();
+
+function StampMark({ size, animate }: { size: number; animate: boolean }) {
   return (
     <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-      <div
-        className={`anim-stamp flex items-center justify-center rounded-full border-[#4A4527] bg-[#FFE680]/60 text-[#4A4527] ${
-          small ? "h-12 w-12 border-[3px]" : "h-28 w-28 border-4"
-        }`}
+      <svg
+        viewBox="0 0 100 100"
+        width={size}
+        height={size}
+        className={`${noteFont.className} mix-blend-multiply text-[#C2563F] ${animate ? "anim-stamp-down" : ""}`}
+        style={animate ? undefined : { transform: "rotate(-12deg)", opacity: 0.92 }}
+        aria-hidden
       >
-        <IconCheck className={small ? "h-6 w-6" : "h-14 w-14"} />
-      </div>
+        <polygon points={SEAL_PTS} fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinejoin="round" />
+        <circle cx="50" cy="50" r="38" fill="none" stroke="currentColor" strokeWidth="1.6" />
+        <path d="M39 38l8 8 14-15" fill="none" stroke="currentColor" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round" />
+        <text x="50" y="69" textAnchor="middle" fontSize="19" fontWeight="700" fill="currentColor">
+          สำเร็จ
+        </text>
+      </svg>
     </div>
   );
+}
+
+/* ---------- reorder animation (FLIP) ---------- */
+function useFlipReorder(
+  ref: React.RefObject<HTMLElement | null>,
+  sig: string,
+  onReorder?: () => void,
+  swap = false
+) {
+  const pos = useRef<Map<string, { x: number; y: number }>>(new Map());
+  const order = useRef<string[]>([]);
+  useIsoLayout(() => {
+    const c = ref.current;
+    if (!c) return;
+    const els = Array.from(c.children) as HTMLElement[];
+    const ids = els.map((el) => el.dataset.noteId ?? "");
+    const next = new Map<string, { x: number; y: number }>();
+    els.forEach((el, i) => next.set(ids[i], { x: el.offsetLeft, y: el.offsetTop }));
+    const prev = pos.current;
+    const prevOrder = order.current;
+    const same = prevOrder.length === ids.length && ids.every((id) => prev.has(id));
+    if (same && prevOrder.join("|") !== ids.join("|")) {
+      onReorder?.();
+      els.forEach((el, i) => {
+        const o = prev.get(ids[i]);
+        const n = next.get(ids[i]);
+        if (!o || !n) return;
+        if (swap) {
+          if (o.x === n.x && o.y === n.y) return;
+          const dx = o.x - n.x;
+          const dy = o.y - n.y;
+          const back = i > prevOrder.indexOf(ids[i]);
+          el.animate(
+            back
+              ? [
+                  { transform: `translate(${dx}px, ${dy}px) scale(1)` },
+                  { transform: `translate(${dx / 2}px, ${dy / 2}px) scale(1.12)`, offset: 0.5 },
+                  { transform: "none" },
+                ]
+              : [{ transform: `translate(${dx}px, ${dy}px)` }, { transform: "none" }],
+            { duration: 700, easing: "cubic-bezier(.22,1,.36,1)" }
+          );
+          return;
+        }
+        if (i > prevOrder.indexOf(ids[i])) {
+          // ใบที่ไปอยู่หลังสุด ค่อย ๆ โผล่ตรงที่ใหม่
+          el.animate(
+            [
+              { opacity: 0, transform: "scale(.9)" },
+              { opacity: 1, transform: "none" },
+            ],
+            { duration: 500, delay: 250, easing: "ease-out", fill: "backwards" }
+          );
+        } else if (o.x !== n.x || o.y !== n.y) {
+          // ใบที่เหลือเลื่อนเข้ามาแทนที่อย่างนุ่มนวล (เลื่อนจากที่เดิม + จางเข้า + ขยายเล็กน้อย)
+          el.animate(
+            [
+              { transform: `translate(${o.x - n.x}px, ${o.y - n.y}px) scale(.94)`, opacity: 0.4 },
+              { transform: "none", opacity: 1 },
+            ],
+            { duration: 850, easing: "cubic-bezier(.22,1,.36,1)" }
+          );
+        }
+      });
+    }
+    pos.current = next;
+    order.current = ids;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sig]);
 }
 
 /* ---------- post-it carousel (single view) ---------- */
@@ -921,6 +1164,8 @@ function NoteCarousel({
   onRemove,
   onEdit,
   onAdd,
+  stampMode,
+  floatingIds,
 }: {
   tasks: Task[];
   focusId: string | null;
@@ -929,12 +1174,30 @@ function NoteCarousel({
   onRemove: (id: string) => void;
   onEdit: (id: string, patch: Partial<Task>) => void;
   onAdd: (title: string, time: string, c: number) => void;
+  stampMode: boolean;
+  floatingIds: Set<string>;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const prevLen = useRef(tasks.length);
   const first = useRef(true);
   const [page, setPage] = useState(0);
+  const pageRef = useRef(0);
+  const snapTimer = useRef(0);
   const total = tasks.length + 1;
+  // หลังโน้ตที่ประทับลอยไปหลังสุด ให้หน้าจอค้างอยู่ที่ช่องเดิม = ใบใหม่ที่เลื่อนมาแทน
+  // ปิด scroll-snap ชั่วคราว กันเบราว์เซอร์ดีดกลับไปหาโน้ตใบเดิมที่ถูกย้ายตำแหน่ง
+  useFlipReorder(ref, tasks.map((t) => t.id).join("|"), () => {
+    const c = ref.current;
+    if (!c) return;
+    c.style.scrollSnapType = "none";
+    goTo(pageRef.current, "auto");
+    window.clearTimeout(snapTimer.current);
+    snapTimer.current = window.setTimeout(() => {
+      if (ref.current) ref.current.style.scrollSnapType = "";
+    }, 950);
+  });
+
+  useEffect(() => () => window.clearTimeout(snapTimer.current), []);
 
   const goTo = (i: number, behavior: ScrollBehavior = "smooth") => {
     const c = ref.current;
@@ -975,6 +1238,7 @@ function NoteCarousel({
         best = i;
       }
     });
+    pageRef.current = best;
     setPage(best);
   };
 
@@ -983,16 +1247,22 @@ function NoteCarousel({
       <div
         ref={ref}
         onScroll={onScroll}
+        style={{ overflowAnchor: "none" }}
         className="relative -mx-5 flex snap-x snap-mandatory gap-4 overflow-x-auto overscroll-x-contain px-[8%] py-5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
-        {tasks.map((t, i) => (
-          <div key={t.id} data-note-id={t.id} className="w-[84%] shrink-0 snap-center">
+        {tasks.map((t) => (
+          <div
+            key={t.id}
+            data-note-id={t.id}
+            className={`w-[84%] shrink-0 snap-center ${floatingIds.has(t.id) ? "anim-float" : ""}`}
+          >
             <Note
               task={t}
-              tilt={TILTS[i % TILTS.length]}
+              tilt={tiltOf(t.id)}
               onToggle={() => onToggle(t.id)}
               onRemove={() => onRemove(t.id)}
               onEdit={(patch) => onEdit(t.id, patch)}
+              stampMode={stampMode}
             />
           </div>
         ))}
@@ -1023,13 +1293,23 @@ function NoteGrid({
   focusId,
   onFocused,
   onOpen,
+  onToggle,
+  flip,
+  stampMode,
+  floatingIds,
 }: {
   tasks: Task[];
   focusId: string | null;
   onFocused: () => void;
   onOpen: (id: string) => void;
+  onToggle: (id: string) => void;
+  flip: boolean;
+  stampMode: boolean;
+  floatingIds: Set<string>;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+
+  useFlipReorder(ref, tasks.map((t) => t.id).join("|"), undefined, true);
 
   useEffect(() => {
     if (!focusId) return;
@@ -1042,16 +1322,27 @@ function NoteGrid({
     <section className="mt-2">
       <div ref={ref} className="grid grid-cols-3 gap-3 py-4">
         {tasks.map((t, i) => (
-          <GridNote key={t.id} task={t} index={i} onOpen={() => onOpen(t.id)} />
+          <GridNote
+            key={t.id}
+            task={t}
+            index={i}
+            flip={flip}
+            stampMode={stampMode}
+            floating={floatingIds.has(t.id)}
+            onOpen={() => onOpen(t.id)}
+            onToggle={() => onToggle(t.id)}
+          />
         ))}
         <div
           data-note-id={NEW_ID}
-          className="anim-paper"
+          className={flip ? "" : "anim-paper"}
           style={
-            {
-              animationDelay: `${Math.min(tasks.length, 11) * 45}ms`,
-              "--r": `${tasks.length % 2 ? -5 : 5}deg`,
-            } as React.CSSProperties
+            flip
+              ? undefined
+              : ({
+                  animationDelay: `${Math.min(tasks.length, 11) * 45}ms`,
+                  "--r": `${tasks.length % 2 ? -5 : 5}deg`,
+                } as React.CSSProperties)
           }
         >
           <button
@@ -1071,54 +1362,65 @@ function NoteGrid({
 function GridNote({
   task,
   index,
+  flip,
+  stampMode,
   onOpen,
+  onToggle,
 }: {
   task: Task;
   index: number;
+  flip: boolean;
+  stampMode: boolean;
+  floating: boolean;
   onOpen: () => void;
+  onToggle: () => void;
 }) {
-  const tilt = TILTS[index % TILTS.length] * 1.6;
+  const [paper, setPaper] = useState(() => !flip);
+  const [burst, setBurst] = useState(0);
+  const tilt = tiltOf(task.id) * 1.6;
   const col = colorOf(task);
+
+  const tap = () => {
+    if (stampMode) {
+      onToggle();
+      setBurst((b) => b + 1);
+    } else {
+      onOpen();
+    }
+  };
 
   return (
     <div
       data-note-id={task.id}
-      className="anim-paper"
+      className={paper ? "anim-paper" : ""}
+      onAnimationEnd={(e) => {
+        if (e.target === e.currentTarget) setPaper(false);
+      }}
       style={
-        {
-          animationDelay: `${Math.min(index, 11) * 45}ms`,
-          "--r": `${index % 2 ? -5 : 5}deg`,
-        } as React.CSSProperties
+        paper
+          ? ({
+              animationDelay: `${Math.min(index, 11) * 45}ms`,
+              "--r": `${index % 2 ? -5 : 5}deg`,
+            } as React.CSSProperties)
+          : undefined
       }
     >
       <button
         type="button"
-        onClick={onOpen}
+        onClick={tap}
         aria-label={task.title}
-        className="relative flex aspect-square w-full select-none flex-col rounded-sm p-2.5 text-left shadow-[0_6px_12px_rgba(120,100,20,0.2)] transition-[background-color,box-shadow,scale] duration-300 ease-[cubic-bezier(.22,1,.36,1)] [-webkit-touch-callout:none] active:scale-95 active:shadow-[0_3px_6px_rgba(120,100,20,0.18)]"
+        className={`relative flex aspect-square w-full select-none flex-col rounded-sm p-2.5 text-left shadow-[0_6px_12px_rgba(120,100,20,0.2)] transition-[background-color,box-shadow,scale] duration-300 ease-[cubic-bezier(.22,1,.36,1)] [-webkit-touch-callout:none] active:scale-95 active:shadow-[0_3px_6px_rgba(120,100,20,0.18)]`}
         style={{ background: task.done ? col.done : col.bg, rotate: `${tilt}deg` }}
       >
         <span
           className={`${noteFont.className} line-clamp-4 break-words text-[13px] font-semibold leading-snug transition-colors duration-300 ${
-            task.done ? "text-[#3A3520]/45 line-through" : "text-[#3A3520]"
+            task.done ? "text-[#3A3520]/55" : "text-[#3A3520]"
           }`}
         >
           {task.title}
         </span>
-        <span className="mt-auto flex items-center justify-between text-[10px] text-[#4A4527]/70">
-          <span>{task.time}</span>
-          <span
-            className={`flex h-4 w-4 items-center justify-center rounded-full border transition-colors duration-300 ${
-              task.done ? "border-[#4A4527] bg-[#4A4527] text-[#FFE680]" : "border-[#4A4527]/50"
-            }`}
-          >
-            <IconCheck
-              className={`h-3 w-3 transition-transform duration-300 ease-[cubic-bezier(.34,1.56,.64,1)] ${
-                task.done ? "scale-100" : "scale-0"
-              }`}
-            />
-          </span>
-        </span>
+        <span className="mt-auto text-[10px] text-[#4A4527]/70">{task.time}</span>
+        {task.done && <StampMark key={burst} size={68} animate={burst > 0} />}
       </button>
     </div>
   );
@@ -1131,12 +1433,14 @@ function Note({
   onToggle,
   onRemove,
   onEdit,
+  stampMode,
 }: {
   task: Task;
   tilt: number;
   onToggle: () => void;
   onRemove: () => void;
   onEdit: (patch: Partial<Task>) => void;
+  stampMode: boolean;
 }) {
   const [editing, setEditing] = useState(false);
   const [leaving, setLeaving] = useState(false);
@@ -1157,6 +1461,12 @@ function Note({
   // แตะที่โน้ต = แก้ไขข้อความ (โฟกัสทันทีให้คีย์บอร์ดเด้ง)
   const onNoteClick = (e: React.MouseEvent) => {
     if ((e.target as HTMLElement).closest("button,input,label")) return;
+    if (stampMode) {
+      taRef.current?.blur();
+      flip();
+      return;
+    }
+    if (task.done) return;
     if (!editing) taRef.current?.focus();
   };
 
@@ -1167,20 +1477,7 @@ function Note({
         className="relative flex h-[320px] cursor-text select-none flex-col rounded-sm p-5 shadow-[0_10px_20px_rgba(120,100,20,0.22)] transition-[background-color,box-shadow] duration-500 ease-[cubic-bezier(.22,1,.36,1)] [-webkit-touch-callout:none]"
         style={{ background: task.done ? col.done : col.bg, rotate: `${tilt}deg` }}
       >
-        <div className="flex items-center justify-between">
-          <button
-            onClick={flip}
-            aria-label={task.done ? "ยกเลิกเสร็จสิ้น" : "ทำเสร็จแล้ว"}
-            className={`flex h-9 w-9 items-center justify-center rounded-full border-2 transition-all duration-300 ease-[cubic-bezier(.34,1.56,.64,1)] active:scale-90 ${
-              task.done ? "border-[#4A4527] bg-[#4A4527] text-[#FFE680]" : "border-[#4A4527]/60 bg-white/40"
-            }`}
-          >
-            <IconCheck
-              className={`h-5 w-5 transition-transform duration-300 ease-[cubic-bezier(.34,1.56,.64,1)] ${
-                task.done ? "scale-100" : "scale-0"
-              }`}
-            />
-          </button>
+        <div className="flex items-center justify-end">
           <button
             onClick={remove}
             aria-label="ลบงาน"
@@ -1193,6 +1490,7 @@ function Note({
         <textarea
           ref={taRef}
           value={task.title}
+          readOnly={task.done}
           onChange={(e) => onEdit({ title: e.target.value })}
           onFocus={(e) => {
             setEditing(true);
@@ -1208,7 +1506,7 @@ function Note({
           }}
           className={`${noteFont.className} mt-3 w-full flex-1 resize-none bg-transparent text-[28px] font-semibold leading-[1.3] outline-none transition-colors duration-300 ${
             editing ? "pointer-events-auto select-text" : "pointer-events-none"
-          } ${task.done ? "text-[#3A3520]/45 line-through decoration-2" : "text-[#3A3520]"}`}
+          } ${task.done ? "text-[#3A3520]/55" : "text-[#3A3520]"}`}
         />
 
         <label className="mt-2 flex items-center gap-1.5 text-sm text-[#4A4527]/80">
@@ -1216,12 +1514,13 @@ function Note({
           <input
             type="time"
             value={task.time}
+            disabled={task.done}
             onChange={(e) => onEdit({ time: e.target.value })}
             className="bg-transparent outline-none"
           />
         </label>
 
-        {burst > 0 && task.done && <Stamp key={burst} />}
+        {task.done && <StampMark key={burst} size={150} animate={burst > 0} />}
       </div>
     </div>
   );
