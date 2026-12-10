@@ -13,6 +13,7 @@ type Task = {
   time: string; // HH:mm
   done: boolean;
   date: string; // yyyy-mm-dd
+  c?: number; // index สีพาสเทลของโพสต์อิท
 };
 type View = "single" | "grid";
 
@@ -22,10 +23,29 @@ const MONTHS = [
   "กรกฎาคม", "สิงหาคม", "กันยายน", "ตุลาคม", "พฤศจิกายน", "ธันวาคม",
 ];
 const STORAGE_KEY = "todo-app-v1";
+const MEMO_KEY = "todo-app-memos-v1";
 const DAYS_BACK = 60;
 const DAYS_FORWARD = 120;
 const TILTS = [-1.2, 0.9, -0.6, 1.1];
 const NEW_ID = "__new__";
+
+/* สีพาสเทลของโพสต์อิท (bg = ปกติ, done = ตอนติ๊กเสร็จ) */
+const PASTELS = [
+  { bg: "#FFD6E0", done: "#F0E1E5" }, // ชมพู
+  { bg: "#FFDCC2", done: "#F1E5DB" }, // พีช
+  { bg: "#FFF1A8", done: "#EFEBCF" }, // เหลือง
+  { bg: "#CDEFD6", done: "#E0EDE3" }, // มิ้นท์
+  { bg: "#C9E5FA", done: "#DFEBF3" }, // ฟ้า
+  { bg: "#DDD0FA", done: "#E8E2F2" }, // ม่วงลาเวนเดอร์
+  { bg: "#F8D2F0", done: "#EDDDEA" }, // ชมพูอมม่วง
+];
+const randColor = () => Math.floor(Math.random() * PASTELS.length);
+const hashStr = (s: string) => {
+  let h = 0;
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return h;
+};
+const colorOf = (t: Task) => PASTELS[(t.c ?? hashStr(t.id)) % PASTELS.length];
 
 /* ---------- animations ---------- */
 const CSS = `
@@ -35,8 +55,9 @@ body{touch-action:manipulation;overscroll-behavior-y:none}
 @keyframes note-out{to{opacity:0;transform:translateY(-14px) scale(.88)}}
 @keyframes pop-a{0%{transform:scale(1)}35%{transform:scale(.93)}70%{transform:scale(1.03)}100%{transform:scale(1)}}
 @keyframes pop-b{0%{transform:scale(1)}35%{transform:scale(.93)}70%{transform:scale(1.03)}100%{transform:scale(1)}}
-@keyframes view-grid{from{opacity:0;transform:scale(1.08)}to{opacity:1;transform:none}}
-@keyframes view-single{from{opacity:0;transform:scale(.9)}to{opacity:1;transform:none}}
+@keyframes view-grid{from{opacity:0;transform:scale(1.12)}to{opacity:1;transform:none}}
+@keyframes view-single{from{opacity:0;transform:scale(.88) rotate(-1.5deg)}to{opacity:1;transform:none}}
+@keyframes paper-in{0%{opacity:0;transform:translateY(-12px) scale(1.3) rotate(var(--r,5deg))}55%{opacity:1}100%{opacity:1;transform:none}}
 @keyframes stamp{0%{opacity:0;transform:scale(1.8) rotate(-14deg)}35%{opacity:1;transform:scale(1) rotate(-8deg)}75%{opacity:1;transform:scale(1) rotate(-8deg)}100%{opacity:0;transform:scale(1.05) rotate(-8deg)}}
 @keyframes fade-in{from{opacity:0}to{opacity:1}}
 @keyframes fade-up{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
@@ -47,8 +68,9 @@ body{touch-action:manipulation;overscroll-behavior-y:none}
 .anim-note-out{animation:note-out .26s cubic-bezier(.4,0,1,1) forwards}
 .anim-pop-a{animation:pop-a .4s cubic-bezier(.34,1.56,.64,1)}
 .anim-pop-b{animation:pop-b .4s cubic-bezier(.34,1.56,.64,1)}
-.anim-view-grid{animation:view-grid .42s cubic-bezier(.22,1,.36,1) both}
-.anim-view-single{animation:view-single .42s cubic-bezier(.22,1,.36,1) both}
+.anim-view-grid{animation:view-grid .55s cubic-bezier(.22,1,.36,1) both}
+.anim-view-single{animation:view-single .55s cubic-bezier(.22,1,.36,1) both}
+.anim-paper{animation:paper-in .65s cubic-bezier(.22,1,.36,1) both}
 .anim-stamp{animation:stamp .9s cubic-bezier(.22,1,.36,1) forwards}
 .anim-fade{animation:fade-in .25s ease both}
 .anim-swap{animation:fade-up .35s cubic-bezier(.22,1,.36,1) both}
@@ -80,7 +102,7 @@ const vibrate = (ms: number) => {
 
 function seedTasks(todayKey: string): Task[] {
   const mk = (title: string, time: string, done = false): Task => ({
-    id: uid(), title, time, done, date: todayKey,
+    id: uid(), title, time, done, date: todayKey, c: randColor(),
   });
   return [
     mk("วางแผนงานสัปดาห์นี้", "09:00"),
@@ -195,29 +217,6 @@ function parseSpeech(raw: string): { title: string; time: string }[] {
   return out.map(({ title, time }) => ({ title, time }));
 }
 
-/* ---------- tap helper (single vs double) ---------- */
-function useTap(single: () => void, double: () => void, delay = 240) {
-  const timer = useRef<number | null>(null);
-  useEffect(
-    () => () => {
-      if (timer.current !== null) clearTimeout(timer.current);
-    },
-    []
-  );
-  return () => {
-    if (timer.current !== null) {
-      clearTimeout(timer.current);
-      timer.current = null;
-      double();
-    } else {
-      timer.current = window.setTimeout(() => {
-        timer.current = null;
-        single();
-      }, delay);
-    }
-  };
-}
-
 /* ---------- icons ---------- */
 type IconProps = { className?: string };
 const Svg = ({ className = "w-5 h-5", children }: IconProps & { children: React.ReactNode }) => (
@@ -231,6 +230,10 @@ const IconClock = (p: IconProps) => <Svg {...p}><circle cx="12" cy="12" r="9" />
 const IconTrash = (p: IconProps) => <Svg {...p}><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14" /></Svg>;
 const IconMic = (p: IconProps) => <Svg {...p}><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3" /></Svg>;
 const IconPlus = (p: IconProps) => <Svg {...p}><path d="M12 5v14M5 12h14" /></Svg>;
+const IconCalendar = (p: IconProps) => <Svg {...p}><rect x="3" y="5" width="18" height="16" rx="2" /><path d="M16 3v4M8 3v4M3 11h18" /></Svg>;
+const IconChevL = (p: IconProps) => <Svg {...p}><path d="m15 18-6-6 6-6" /></Svg>;
+const IconChevR = (p: IconProps) => <Svg {...p}><path d="m9 18 6-6-6-6" /></Svg>;
+const IconStar = (p: IconProps) => <Svg {...p}><path d="m12 3 2.6 5.6 6.1.7-4.5 4.2 1.2 6-5.4-3-5.4 3 1.2-6L3.3 9.3l6.1-.7z" /></Svg>;
 
 /* ---------- main ---------- */
 export default function Home() {
@@ -242,6 +245,13 @@ export default function Home() {
   const [focusId, setFocusId] = useState<string | null>(null);
   const [voice, setVoice] = useState<{ final: string; interim: string } | null>(null);
   const [toast, setToast] = useState<{ msg: string; n: number } | null>(null);
+  const [anchor, setAnchor] = useState<Date>(() => new Date(0));
+  const [vis, setVis] = useState<{ m: number; y: number }>({ m: 0, y: 1970 });
+  const [todayDir, setTodayDir] = useState<"left" | "right" | null>(null);
+  const [memos, setMemos] = useState<Record<string, string>>({});
+  const [cal, setCal] = useState<{ y: number; m: number } | null>(null);
+  const [stuck, setStuck] = useState(false);
+  const dateRef = useRef<HTMLElement>(null);
 
   const stripRef = useRef<HTMLDivElement>(null);
   const pinchRef = useRef<HTMLDivElement>(null);
@@ -261,10 +271,16 @@ export default function Home() {
     const now = new Date();
     setToday(now);
     setSelected(now);
+    setAnchor(now);
+    setVis({ m: now.getMonth(), y: now.getFullYear() });
     let loaded: Task[] | null = null;
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (raw) loaded = JSON.parse(raw);
+    } catch {}
+    try {
+      const rm = localStorage.getItem(MEMO_KEY);
+      if (rm) setMemos(JSON.parse(rm));
     } catch {}
     setTasks(loaded ?? seedTasks(toKey(now)));
     setReady(true);
@@ -276,6 +292,13 @@ export default function Home() {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(tasks));
     } catch {}
   }, [tasks, ready]);
+
+  useEffect(() => {
+    if (!ready) return;
+    try {
+      localStorage.setItem(MEMO_KEY, JSON.stringify(memos));
+    } catch {}
+  }, [memos, ready]);
 
   // block browser zoom (pinch, iOS gestures, ctrl +/-)
   useEffect(() => {
@@ -328,7 +351,7 @@ export default function Home() {
     const noteAt = (x: number, y: number) =>
       document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-note-id]")?.dataset.noteId ?? null;
     const reset = () => {
-      zoom.style.transition = "transform .38s cubic-bezier(.22,1,.36,1)";
+      zoom.style.transition = "transform .6s cubic-bezier(.22,1,.36,1)";
       zoom.style.transform = "";
     };
 
@@ -348,7 +371,10 @@ export default function Home() {
       e.preventDefault();
       if (g.fired) return;
       const ratio = dist(e.touches) / g.start;
-      zoom.style.transform = `scale(${Math.min(1.15, Math.max(0.85, ratio))})`;
+      // ขยับตามนิ้วแบบนุ่ม ๆ เหมือนกระดาษเอียงเล็กน้อย
+      const s = Math.min(1.3, Math.max(0.75, ratio));
+      zoom.style.transition = "transform .14s ease-out";
+      zoom.style.transform = `scale(${s}) rotate(${(1 - s) * 6}deg)`;
       if (viewRef.current === "single" && ratio < 0.8) {
         g.fired = true;
         reset();
@@ -415,21 +441,69 @@ export default function Home() {
   const todayKey = toKey(today);
   const isToday = selectedKey === todayKey;
 
+  const days = useMemo(
+    () => Array.from({ length: DAYS_BACK + DAYS_FORWARD + 1 }, (_, i) => addDays(anchor, i - DAYS_BACK)),
+    [anchor]
+  );
+
+  const scrollStripTo = useCallback((key: string, behavior: ScrollBehavior = "smooth") => {
+    const c = stripRef.current;
+    const el = c?.querySelector<HTMLElement>(`[data-key="${key}"]`);
+    if (!c || !el) return;
+    c.scrollTo({ left: el.offsetLeft - (c.clientWidth - el.clientWidth) / 2, behavior });
+  }, []);
+
   // center the selected day in the strip
   useEffect(() => {
     if (!ready) return;
-    const c = stripRef.current;
-    const el = c?.querySelector<HTMLElement>(`[data-key="${selectedKey}"]`);
-    if (!c || !el) return;
-    c.scrollTo({ left: el.offsetLeft - (c.clientWidth - el.clientWidth) / 2, behavior: "smooth" });
-  }, [selectedKey, ready]);
+    scrollStripTo(selectedKey);
+  }, [selectedKey, ready, days, scrollStripTo]);
 
-  const days = useMemo(
-    () => Array.from({ length: DAYS_BACK + DAYS_FORWARD + 1 }, (_, i) => addDays(today, i - DAYS_BACK)),
-    [today]
-  );
+  // เดือน/ปีเปลี่ยนตามวันที่แสดงอยู่ + ปุ่ม "วันนี้" ที่ขอบเมื่อวันนี้หลุดจอ
+  const updateStrip = useCallback(() => {
+    const c = stripRef.current;
+    if (!c || c.children.length < 2) return;
+    const first = c.children[0] as HTMLElement;
+    const step = (c.children[1] as HTMLElement).offsetLeft - first.offsetLeft;
+    if (step <= 0) return;
+    const idx = Math.min(
+      days.length - 1,
+      Math.max(0, Math.floor((c.scrollLeft + c.clientWidth / 2 - first.offsetLeft) / step))
+    );
+    const d = days[idx];
+    setVis((v) => (v.m === d.getMonth() && v.y === d.getFullYear() ? v : { m: d.getMonth(), y: d.getFullYear() }));
+    const el = c.querySelector<HTMLElement>(`[data-key="${todayKey}"]`);
+    let dir: "left" | "right" | null = null;
+    if (!el) dir = todayKey < toKey(days[0]) ? "left" : "right";
+    else if (el.offsetLeft + el.offsetWidth < c.scrollLeft + 6) dir = "left";
+    else if (el.offsetLeft > c.scrollLeft + c.clientWidth - 6) dir = "right";
+    setTodayDir(dir);
+  }, [days, todayKey]);
+
+  useEffect(() => {
+    if (!ready) return;
+    const id = requestAnimationFrame(updateStrip);
+    return () => cancelAnimationFrame(id);
+  }, [ready, updateStrip]);
+
+  // เงาใต้แถบวันที่ตอนที่มันลอยติดขอบบน
+  useEffect(() => {
+    if (!ready) return;
+    const onScroll = () => setStuck((dateRef.current?.getBoundingClientRect().top ?? 1) <= 0.5);
+    onScroll();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, [ready]);
 
   const dayTasks = useMemo(() => tasks.filter((t) => t.date === selectedKey), [tasks, selectedKey]);
+  const markedDates = useMemo(() => {
+    const set = new Set<string>();
+    tasks.forEach((t) => set.add(t.date));
+    Object.entries(memos).forEach(([k, v]) => {
+      if (v.trim()) set.add(k);
+    });
+    return set;
+  }, [tasks, memos]);
   const doneCount = dayTasks.filter((t) => t.done).length;
   const percent = dayTasks.length ? Math.round((doneCount / dayTasks.length) * 100) : 0;
 
@@ -440,14 +514,36 @@ export default function Home() {
   const remove = (id: string) => setTasks((ts) => ts.filter((t) => t.id !== id));
   const edit = (id: string, patch: Partial<Task>) =>
     setTasks((ts) => ts.map((t) => (t.id === id ? { ...t, ...patch } : t)));
-  const add = (title: string, time: string) =>
-    setTasks((ts) => [...ts, { id: uid(), title, time, done: false, date: selectedKey }]);
+  const add = (title: string, time: string, c: number) =>
+    setTasks((ts) => [...ts, { id: uid(), title, time, done: false, date: selectedKey, c }]);
   const addMany = (items: { title: string; time: string }[]) => {
-    const created: Task[] = items.map((it) => ({ id: uid(), title: it.title, time: it.time, done: false, date: selectedKey }));
+    const created: Task[] = items.map((it) => ({
+      id: uid(), title: it.title, time: it.time, done: false, date: selectedKey, c: randColor(),
+    }));
     setTasks((ts) => [...ts, ...created]);
     return created;
   };
   const clearFocus = useCallback(() => setFocusId(null), []);
+  const setMemo = (key: string, text: string) =>
+    setMemos((m) => {
+      const n = { ...m };
+      if (text) n[key] = text;
+      else delete n[key];
+      return n;
+    });
+  const outOfRange = (k: string) => k < toKey(days[0]) || k > toKey(days[days.length - 1]);
+  const pickDate = (d: Date) => {
+    if (outOfRange(toKey(d))) setAnchor(d);
+    setSelected(d);
+    setVis({ m: d.getMonth(), y: d.getFullYear() });
+    setCal(null);
+  };
+  const goToday = () => {
+    if (outOfRange(todayKey)) setAnchor(today);
+    setSelected(today);
+    scrollStripTo(todayKey);
+  };
+  const openCal = () => setCal({ y: selected.getFullYear(), m: selected.getMonth() });
 
   /* ---------- voice ---------- */
   const startVoice = () => {
@@ -534,7 +630,7 @@ export default function Home() {
   return (
     <div className={`${font.className} min-h-screen bg-[#EDE9DC]`}>
       <style dangerouslySetInnerHTML={{ __html: CSS }} />
-      <div className="relative mx-auto min-h-screen w-full max-w-[430px] overflow-x-hidden bg-[#FFFDF5] pb-32 text-[#2B2A26] shadow-sm">
+      <div className="relative mx-auto min-h-screen w-full max-w-[430px] overflow-x-clip bg-[#FFFDF5] pb-32 text-[#2B2A26] shadow-sm">
         {/* header */}
         <header className="flex items-center justify-between px-5 pt-5">
           <div className="flex items-center gap-2.5">
@@ -572,52 +668,88 @@ export default function Home() {
               </div>
             </section>
 
-            {/* date strip */}
-            <section className="mt-6">
+            {/* date strip (sticky) */}
+            <section
+              ref={dateRef}
+              className={`sticky top-0 z-20 -mx-5 mt-4 bg-[#FFFDF5] px-5 pb-2 transition-shadow duration-300 ${
+                stuck ? "shadow-[0_8px_14px_-10px_rgba(74,69,39,0.35)]" : ""
+              }`}
+              style={{ paddingTop: "calc(env(safe-area-inset-top) + 8px)" }}
+            >
               <div className="flex items-center justify-between">
-                <h2 key={`${selected.getMonth()}-${selected.getFullYear()}`} className="anim-swap text-base font-semibold">
-                  {MONTHS[selected.getMonth()]} {buddhist(selected)}
+                <h2 key={`${vis.m}-${vis.y}`} className="anim-swap text-base font-semibold">
+                  {MONTHS[vis.m]} {vis.y + 543}
                 </h2>
-                {!isToday && (
+                <div className="flex items-center gap-2">
+                  {!isToday && (
+                    <button
+                      onClick={goToday}
+                      className="anim-fade rounded-full bg-[#F3EDD3] px-3 py-1 text-xs font-medium transition duration-200 active:scale-90"
+                    >
+                      วันนี้
+                    </button>
+                  )}
                   <button
-                    onClick={() => setSelected(new Date())}
-                    className="anim-fade rounded-full bg-[#F3EDD3] px-3 py-1 text-xs font-medium transition duration-200 active:scale-90"
+                    onClick={openCal}
+                    aria-label="เปิดปฏิทินทั้งเดือน"
+                    className="flex h-8 w-8 items-center justify-center rounded-full bg-[#F7E28C] transition duration-200 active:scale-90"
                   >
-                    วันนี้
+                    <IconCalendar className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+              <div className="relative -mx-5 mt-3">
+                <div
+                  ref={stripRef}
+                  onScroll={updateStrip}
+                  className="relative flex gap-1 overflow-x-auto scroll-smooth px-5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                >
+                  {days.map((d) => {
+                    const k = toKey(d);
+                    const active = k === selectedKey;
+                    const hasTask = markedDates.has(k);
+                    return (
+                      <button
+                        key={k}
+                        data-key={k}
+                        onClick={() => setSelected(d)}
+                        className={`flex w-[52px] shrink-0 flex-col items-center gap-1.5 rounded-2xl py-2.5 transition-all duration-300 ease-[cubic-bezier(.22,1,.36,1)] active:scale-90 ${
+                          active ? "bg-[#F7E28C]" : "hover:bg-[#F8F2DA]"
+                        }`}
+                      >
+                        <span className={`text-[11px] transition-colors duration-300 ${active ? "text-[#5E5530]" : "text-[#8A867A]"}`}>
+                          {DAYS_SHORT[d.getDay()]}
+                        </span>
+                        <span className={`text-[17px] font-semibold ${k === todayKey && !active ? "text-[#B8860B]" : ""}`}>
+                          {d.getDate()}
+                        </span>
+                        <span
+                          className={`h-1 w-1 rounded-full transition-colors duration-300 ${
+                            hasTask ? (active ? "bg-[#4A4527]" : "bg-[#D9A15A]") : "bg-transparent"
+                          }`}
+                        />
+                      </button>
+                    );
+                  })}
+                </div>
+                {todayDir && (
+                  <button
+                    key={todayDir}
+                    onClick={goToday}
+                    aria-label="กลับไปวันนี้"
+                    className={`anim-fade absolute top-1/2 z-10 flex w-[52px] -translate-y-1/2 flex-col items-center gap-1.5 rounded-2xl bg-[#F7E28C] py-2.5 shadow-[0_6px_14px_rgba(120,100,20,0.25)] transition-transform duration-200 active:scale-90 ${
+                      todayDir === "left" ? "left-2" : "right-2"
+                    }`}
+                  >
+                    <span className="text-[11px] text-[#5E5530]">{DAYS_SHORT[today.getDay()]}</span>
+                    <span className="text-[17px] font-semibold">{today.getDate()}</span>
+                    {todayDir === "left" ? (
+                      <IconChevL className="h-3 w-3 text-[#4A4527]" />
+                    ) : (
+                      <IconChevR className="h-3 w-3 text-[#4A4527]" />
+                    )}
                   </button>
                 )}
-              </div>
-              <div
-                ref={stripRef}
-                className="relative -mx-5 mt-3 flex gap-1 overflow-x-auto scroll-smooth px-5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-              >
-                {days.map((d) => {
-                  const k = toKey(d);
-                  const active = k === selectedKey;
-                  const hasTask = tasks.some((t) => t.date === k);
-                  return (
-                    <button
-                      key={k}
-                      data-key={k}
-                      onClick={() => setSelected(d)}
-                      className={`flex w-[52px] shrink-0 flex-col items-center gap-1.5 rounded-2xl py-2.5 transition-all duration-300 ease-[cubic-bezier(.22,1,.36,1)] active:scale-90 ${
-                        active ? "bg-[#F7E28C]" : "hover:bg-[#F8F2DA]"
-                      }`}
-                    >
-                      <span className={`text-[11px] transition-colors duration-300 ${active ? "text-[#5E5530]" : "text-[#8A867A]"}`}>
-                        {DAYS_SHORT[d.getDay()]}
-                      </span>
-                      <span className={`text-[17px] font-semibold ${k === todayKey && !active ? "text-[#B8860B]" : ""}`}>
-                        {d.getDate()}
-                      </span>
-                      <span
-                        className={`h-1 w-1 rounded-full transition-colors duration-300 ${
-                          hasTask ? (active ? "bg-[#4A4527]" : "bg-[#D9A15A]") : "bg-transparent"
-                        }`}
-                      />
-                    </button>
-                  );
-                })}
               </div>
             </section>
 
@@ -652,12 +784,18 @@ export default function Home() {
                       focusId={focusId}
                       onFocused={clearFocus}
                       onOpen={(id) => toSingle(id)}
-                      onToggle={toggle}
                     />
                   </div>
                 )}
               </div>
             </div>
+
+            <DayMemo
+              key={selectedKey}
+              label={isToday ? "โน้ตสำคัญของวันนี้" : `โน้ตสำคัญวันที่ ${selected.getDate()}`}
+              value={memos[selectedKey] ?? ""}
+              onChange={(v) => setMemo(selectedKey, v)}
+            />
           </main>
         )}
       </div>
@@ -731,6 +869,20 @@ export default function Home() {
         </div>
       )}
 
+      {/* full month calendar */}
+      {cal && (
+        <CalendarSheet
+          cal={cal}
+          setCal={setCal}
+          selectedKey={selectedKey}
+          todayKey={todayKey}
+          today={today}
+          marked={markedDates}
+          onPick={pickDate}
+          onClose={() => setCal(null)}
+        />
+      )}
+
       {/* toast */}
       {toast && (
         <div
@@ -776,7 +928,7 @@ function NoteCarousel({
   onToggle: (id: string) => void;
   onRemove: (id: string) => void;
   onEdit: (id: string, patch: Partial<Task>) => void;
-  onAdd: (title: string, time: string) => void;
+  onAdd: (title: string, time: string, c: number) => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const prevLen = useRef(tasks.length);
@@ -861,11 +1013,6 @@ function NoteCarousel({
           />
         ))}
       </div>
-      <p className="mt-3 text-center text-xs leading-relaxed text-[#8A867A]">
-        ปัดซ้าย–ขวาเพื่อดูโน้ต · แตะสองครั้งเพื่อติ๊ก
-        <br />
-        ใช้สองนิ้วจีบเข้าเพื่อดูทั้งหมด
-      </p>
     </section>
   );
 }
@@ -876,13 +1023,11 @@ function NoteGrid({
   focusId,
   onFocused,
   onOpen,
-  onToggle,
 }: {
   tasks: Task[];
   focusId: string | null;
   onFocused: () => void;
   onOpen: (id: string) => void;
-  onToggle: (id: string) => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
 
@@ -897,12 +1042,17 @@ function NoteGrid({
     <section className="mt-2">
       <div ref={ref} className="grid grid-cols-3 gap-3 py-4">
         {tasks.map((t, i) => (
-          <GridNote key={t.id} task={t} index={i} onOpen={() => onOpen(t.id)} onToggle={() => onToggle(t.id)} />
+          <GridNote key={t.id} task={t} index={i} onOpen={() => onOpen(t.id)} />
         ))}
         <div
           data-note-id={NEW_ID}
-          className="anim-note-in"
-          style={{ animationDelay: `${Math.min(tasks.length, 11) * 35}ms` }}
+          className="anim-paper"
+          style={
+            {
+              animationDelay: `${Math.min(tasks.length, 11) * 45}ms`,
+              "--r": `${tasks.length % 2 ? -5 : 5}deg`,
+            } as React.CSSProperties
+          }
         >
           <button
             type="button"
@@ -914,11 +1064,6 @@ function NoteGrid({
           </button>
         </div>
       </div>
-      <p className="mt-1 text-center text-xs leading-relaxed text-[#8A867A]">
-        แตะเพื่อเปิดอ่าน · แตะสองครั้งเพื่อติ๊ก
-        <br />
-        ใช้สองนิ้วถ่างออกเพื่อขยายโน้ต
-      </p>
     </section>
   );
 }
@@ -927,32 +1072,31 @@ function GridNote({
   task,
   index,
   onOpen,
-  onToggle,
 }: {
   task: Task;
   index: number;
   onOpen: () => void;
-  onToggle: () => void;
 }) {
-  const [burst, setBurst] = useState(0);
-  const tap = useTap(onOpen, () => {
-    onToggle();
-    setBurst((b) => b + 1);
-  });
   const tilt = TILTS[index % TILTS.length] * 1.6;
+  const col = colorOf(task);
 
   return (
     <div
       data-note-id={task.id}
-      className={burst === 0 ? "anim-note-in" : burst % 2 ? "anim-pop-a" : "anim-pop-b"}
-      style={burst === 0 ? { animationDelay: `${Math.min(index, 11) * 35}ms` } : undefined}
+      className="anim-paper"
+      style={
+        {
+          animationDelay: `${Math.min(index, 11) * 45}ms`,
+          "--r": `${index % 2 ? -5 : 5}deg`,
+        } as React.CSSProperties
+      }
     >
       <button
         type="button"
-        onClick={tap}
+        onClick={onOpen}
         aria-label={task.title}
         className="relative flex aspect-square w-full select-none flex-col rounded-sm p-2.5 text-left shadow-[0_6px_12px_rgba(120,100,20,0.2)] transition-[background-color,box-shadow,scale] duration-300 ease-[cubic-bezier(.22,1,.36,1)] [-webkit-touch-callout:none] active:scale-95 active:shadow-[0_3px_6px_rgba(120,100,20,0.18)]"
-        style={{ background: task.done ? "#EFE8C0" : "#FFE680", rotate: `${tilt}deg` }}
+        style={{ background: task.done ? col.done : col.bg, rotate: `${tilt}deg` }}
       >
         <span
           className={`${noteFont.className} line-clamp-4 break-words text-[13px] font-semibold leading-snug transition-colors duration-300 ${
@@ -975,7 +1119,6 @@ function GridNote({
             />
           </span>
         </span>
-        {burst > 0 && task.done && <Stamp key={burst} small />}
       </button>
     </div>
   );
@@ -999,7 +1142,7 @@ function Note({
   const [leaving, setLeaving] = useState(false);
   const [burst, setBurst] = useState(0);
   const taRef = useRef<HTMLTextAreaElement>(null);
-  const enteredAt = useRef(0);
+  const col = colorOf(task);
 
   const remove = () => {
     if (leaving) return;
@@ -1011,20 +1154,10 @@ function Note({
     setBurst((b) => b + 1);
   };
 
-  // tap once = edit (focus right away so the keyboard opens), tap twice quickly = check
+  // แตะที่โน้ต = แก้ไขข้อความ (โฟกัสทันทีให้คีย์บอร์ดเด้ง)
   const onNoteClick = (e: React.MouseEvent) => {
     if ((e.target as HTMLElement).closest("button,input,label")) return;
-    const now = Date.now();
-    if (now - enteredAt.current < 320) {
-      enteredAt.current = 0;
-      taRef.current?.blur();
-      flip();
-      return;
-    }
-    if (!editing) {
-      enteredAt.current = now;
-      taRef.current?.focus();
-    }
+    if (!editing) taRef.current?.focus();
   };
 
   return (
@@ -1032,7 +1165,7 @@ function Note({
       <div
         onClick={onNoteClick}
         className="relative flex h-[320px] cursor-text select-none flex-col rounded-sm p-5 shadow-[0_10px_20px_rgba(120,100,20,0.22)] transition-[background-color,box-shadow] duration-500 ease-[cubic-bezier(.22,1,.36,1)] [-webkit-touch-callout:none]"
-        style={{ background: task.done ? "#EFE8C0" : "#FFE680", rotate: `${tilt}deg` }}
+        style={{ background: task.done ? col.done : col.bg, rotate: `${tilt}deg` }}
       >
         <div className="flex items-center justify-between">
           <button
@@ -1095,22 +1228,24 @@ function Note({
 }
 
 /* ---------- blank note (write a new task) ---------- */
-function BlankNote({ tilt, onAdd }: { tilt: number; onAdd: (title: string, time: string) => void }) {
+function BlankNote({ tilt, onAdd }: { tilt: number; onAdd: (title: string, time: string, c: number) => void }) {
   const [title, setTitle] = useState("");
   const [time, setTime] = useState("09:00");
+  const [ci, setCi] = useState(randColor);
 
   const submit = () => {
     if (!title.trim()) return;
-    onAdd(title.trim(), time);
+    onAdd(title.trim(), time, ci);
     setTitle("");
+    setCi(randColor());
     vibrate(12);
   };
 
   return (
     <div className="anim-note-in">
       <div
-        className="flex h-[320px] flex-col rounded-sm p-5 shadow-[0_10px_20px_rgba(120,100,20,0.18)]"
-        style={{ background: "#FFF2B3", rotate: `${tilt}deg` }}
+        className="flex h-[320px] flex-col rounded-sm p-5 shadow-[0_10px_20px_rgba(120,100,20,0.18)] transition-[background-color] duration-500"
+        style={{ background: PASTELS[ci].bg, rotate: `${tilt}deg` }}
       >
         <textarea
           value={title}
@@ -1136,6 +1271,157 @@ function BlankNote({ tilt, onAdd }: { tilt: number; onAdd: (title: string, time:
             แปะโน้ต
           </button>
         </div>
+      </div>
+    </div>
+  );
+}
+
+/* ---------- important note of the day ---------- */
+function DayMemo({
+  label,
+  value,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  onChange: (v: string) => void;
+}) {
+  const ref = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${el.scrollHeight}px`;
+  }, [value]);
+
+  return (
+    <section className="anim-swap mt-4 pb-2">
+      <h2 className="flex items-center gap-1.5 text-base font-semibold">
+        <IconStar className="h-4 w-4 text-[#E5604D]" />
+        {label}
+      </h2>
+      <div
+        className="relative mt-4 rounded-sm px-5 pb-4 pt-6 shadow-[0_10px_20px_rgba(160,70,50,0.18)]"
+        style={{ background: "#FFCFC7", rotate: "-0.6deg" }}
+      >
+        <span className="absolute -top-2 left-1/2 h-4 w-4 -translate-x-1/2 rounded-full bg-[#E5604D] shadow-[0_3px_5px_rgba(120,30,20,0.35)]" />
+        <textarea
+          ref={ref}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          rows={3}
+          placeholder="เขียนสิ่งสำคัญที่ห้ามลืมไว้ตรงนี้…"
+          className={`${noteFont.className} block min-h-[88px] w-full resize-none bg-transparent text-xl font-semibold leading-[1.4] text-[#4A2A24] outline-none placeholder:text-[#4A2A24]/35`}
+        />
+      </div>
+    </section>
+  );
+}
+
+/* ---------- full month calendar ---------- */
+function CalendarSheet({
+  cal,
+  setCal,
+  selectedKey,
+  todayKey,
+  today,
+  marked,
+  onPick,
+  onClose,
+}: {
+  cal: { y: number; m: number };
+  setCal: (v: { y: number; m: number }) => void;
+  selectedKey: string;
+  todayKey: string;
+  today: Date;
+  marked: Set<string>;
+  onPick: (d: Date) => void;
+  onClose: () => void;
+}) {
+  const lead = new Date(cal.y, cal.m, 1).getDay();
+  const count = new Date(cal.y, cal.m + 1, 0).getDate();
+  const cells: (number | null)[] = [
+    ...Array.from({ length: lead }, () => null),
+    ...Array.from({ length: count }, (_, i) => i + 1),
+  ];
+  const shift = (n: number) => {
+    const d = new Date(cal.y, cal.m + n, 1);
+    setCal({ y: d.getFullYear(), m: d.getMonth() });
+  };
+
+  return (
+    <div className="fixed inset-0 z-40 mx-auto max-w-[430px]">
+      <div className="anim-fade absolute inset-0 bg-[#2B2A26]/25 backdrop-blur-[2px]" onClick={onClose} />
+      <div
+        className="anim-sheet absolute inset-x-0 bottom-0 rounded-t-[28px] bg-[#FFFDF5] px-6 pt-4 shadow-[0_-10px_30px_rgba(0,0,0,0.12)]"
+        style={{ paddingBottom: "calc(env(safe-area-inset-bottom) + 20px)" }}
+      >
+        <div className="mx-auto h-1 w-10 rounded-full bg-[#E3DCC0]" />
+
+        <div className="mt-5 flex items-center justify-between">
+          <h3 key={`${cal.y}-${cal.m}`} className="anim-swap text-lg font-semibold">
+            {MONTHS[cal.m]} {cal.y + 543}
+          </h3>
+          <div className="flex items-center gap-1 text-[#4A4527]">
+            <button
+              onClick={() => shift(-1)}
+              aria-label="เดือนก่อนหน้า"
+              className="flex h-9 w-9 items-center justify-center rounded-full transition duration-200 hover:bg-[#F3EDD3] active:scale-90"
+            >
+              <IconChevL className="h-5 w-5" />
+            </button>
+            <button
+              onClick={() => shift(1)}
+              aria-label="เดือนถัดไป"
+              className="flex h-9 w-9 items-center justify-center rounded-full transition duration-200 hover:bg-[#F3EDD3] active:scale-90"
+            >
+              <IconChevR className="h-5 w-5" />
+            </button>
+          </div>
+        </div>
+
+        <div className="mt-4 grid grid-cols-7 text-center text-xs text-[#8A867A]">
+          {DAYS_SHORT.map((d) => (
+            <span key={d} className="py-1">{d}</span>
+          ))}
+        </div>
+
+        <div key={`${cal.y}-${cal.m}`} className="anim-swap mt-1 grid grid-cols-7 gap-y-1">
+          {cells.map((d, i) => {
+            if (d === null) return <span key={`e${i}`} />;
+            const k = `${cal.y}-${pad(cal.m + 1)}-${pad(d)}`;
+            const active = k === selectedKey;
+            const isT = k === todayKey;
+            return (
+              <div key={k} className="flex justify-center">
+                <button
+                  onClick={() => onPick(new Date(cal.y, cal.m, d))}
+                  className={`relative flex h-10 w-10 items-center justify-center rounded-full text-[15px] transition-all duration-200 active:scale-90 ${
+                    active
+                      ? "bg-[#F7E28C] font-semibold"
+                      : isT
+                      ? "font-semibold text-[#B8860B] ring-1 ring-[#E8D07A]"
+                      : "hover:bg-[#F8F2DA]"
+                  }`}
+                >
+                  {d}
+                  {marked.has(k) && (
+                    <span
+                      className={`absolute bottom-1 h-1 w-1 rounded-full ${active ? "bg-[#4A4527]" : "bg-[#D9A15A]"}`}
+                    />
+                  )}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+
+        <button
+          onClick={() => onPick(today)}
+          className="mx-auto mt-4 block rounded-full px-4 py-1.5 text-sm font-medium text-[#4A4527] transition duration-200 hover:bg-[#F3EDD3] active:scale-95"
+        >
+          ไปวันนี้
+        </button>
       </div>
     </div>
   );
